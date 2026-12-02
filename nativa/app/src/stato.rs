@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -344,6 +345,12 @@ pub struct Sessione {
     pub esito_diff: Option<EsitoBuildDiff>,
     /// Breve frase di stato mentre lavora l'agente (chat, build diff, init).
     pub stato_lavoro: String,
+    /// Righe di avanzamento live emesse dall'agente durante il lavoro corrente.
+    pub log_lavoro: Vec<String>,
+    /// Istante di avvio del lavoro corrente, per mostrare il tempo trascorso.
+    pub inizio_lavoro: Option<Instant>,
+    /// Eventuale errore dell'ultimo messaggio in chat (resta visibile finché non viene chiuso).
+    pub errore_chat: Option<String>,
     agente_forzato: Option<String>,
     tx: Sender<Messaggio>,
     rx: Receiver<Messaggio>,
@@ -380,6 +387,9 @@ impl Sessione {
             bozza_gdd,
             esito_diff: None,
             stato_lavoro: String::new(),
+            log_lavoro: Vec::new(),
+            inizio_lavoro: None,
+            errore_chat: None,
             agente_forzato,
             tx,
             rx,
@@ -554,6 +564,11 @@ impl Sessione {
         if self.in_corso.is_some() {
             return;
         }
+        self.log_lavoro.clear();
+        self.inizio_lavoro = Some(Instant::now());
+        if matches!(lavoro, Lavoro::Chat { .. }) {
+            self.errore_chat = None;
+        }
         if lavoro == Lavoro::Build {
             self.righe_build.clear();
             self.resoconto = None;
@@ -604,6 +619,12 @@ impl Sessione {
                     if let Some(i) = &interruttore {
                         a.imposta_interruttore(i.clone());
                     }
+                    let tx_oss = tx.clone();
+                    let ctx_oss = ctx.clone();
+                    a.imposta_osservatore(Arc::new(move |riga: &str| {
+                        let _ = tx_oss.send(Messaggio::StatoLavoro(riga.to_string()));
+                        ctx_oss.request_repaint();
+                    }));
                     a
                 }
                 Err(e) => {
@@ -727,7 +748,19 @@ impl Sessione {
         while let Ok(messaggio) = self.rx.try_recv() {
             match messaggio {
                 Messaggio::Riga(riga) => self.righe_build.push(riga),
-                Messaggio::StatoLavoro(testo) => self.stato_lavoro = testo,
+                Messaggio::StatoLavoro(testo) => {
+                    let pulito = testo.trim().to_string();
+                    if !pulito.is_empty() {
+                        if self.log_lavoro.last().map(String::as_str) != Some(pulito.as_str()) {
+                            self.log_lavoro.push(pulito.clone());
+                            if self.log_lavoro.len() > 40 {
+                                let eccesso = self.log_lavoro.len() - 40;
+                                self.log_lavoro.drain(..eccesso);
+                            }
+                        }
+                        self.stato_lavoro = pulito;
+                    }
+                }
                 Messaggio::Evento(evento) => {
                     // La riga è scritta nella lingua dell'interfaccia.
                     if let Some(riga) = crate::lingua::riga_evento(&evento) {
@@ -756,6 +789,7 @@ impl Sessione {
                     self.in_corso = None;
                     self.avanzamento = None;
                     self.interruttore = None;
+                    self.inizio_lavoro = None;
                     self.stato_lavoro.clear();
                     match esito {
                         Ok(resoconto) => self.resoconto = Some(resoconto),
@@ -768,6 +802,7 @@ impl Sessione {
                 Messaggio::BuildDiff(esito) => {
                     self.in_corso = None;
                     self.interruttore = None;
+                    self.inizio_lavoro = None;
                     self.stato_lavoro.clear();
                     self.build_aperta = true;
                     match esito {
@@ -781,6 +816,7 @@ impl Sessione {
                 Messaggio::AnalisiCodice(esito) => {
                     self.in_corso = None;
                     self.interruttore = None;
+                    self.inizio_lavoro = None;
                     self.stato_lavoro.clear();
                     match esito {
                         Ok(_) => {
@@ -795,6 +831,7 @@ impl Sessione {
                 Messaggio::InitGdd(esito) => {
                     self.in_corso = None;
                     self.interruttore = None;
+                    self.inizio_lavoro = None;
                     self.stato_lavoro.clear();
                     match esito {
                         Ok(_) => {
@@ -808,6 +845,7 @@ impl Sessione {
                 }
                 Messaggio::Capito(esito) => {
                     self.in_corso = None;
+                    self.inizio_lavoro = None;
                     if let Err(e) = esito {
                         errori.push(e);
                     }
@@ -817,6 +855,7 @@ impl Sessione {
                 }
                 Messaggio::Archiviato(esito) => {
                     self.interruttore = None;
+                    self.inizio_lavoro = None;
                     self.stato_lavoro.clear();
                     let (inviato, allegati) = match self.in_corso.take() {
                         Some(Lavoro::Chat { testo, allegati }) => (testo, allegati),
@@ -824,6 +863,7 @@ impl Sessione {
                     };
                     match esito {
                         Ok(_voce) => {
+                            self.errore_chat = None;
                             if let Err(e) = self.ricarica_tutto() {
                                 errori.push(e.0);
                             }
@@ -831,6 +871,7 @@ impl Sessione {
                         Err(e) => {
                             self.testo_chat = inviato;
                             self.allegati_chat = allegati;
+                            self.errore_chat = Some(e.clone());
                             errori.push(e);
                         }
                     }

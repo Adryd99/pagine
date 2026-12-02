@@ -792,9 +792,9 @@ impl App {
                 sessione.allegati_chat.push(percorso);
             }
         }
-        // Durante la build i tempi mostrati devono avanzare anche senza eventi.
-        if sessione.avanzamento.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        // Durante i lavori in corso (chat, build, analisi) i tempi mostrati avanzano anche senza eventi.
+        if sessione.avanzamento.is_some() || sessione.in_corso.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(400));
         }
 
         let pannello = egui::Frame::new().fill(tema.pannello);

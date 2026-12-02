@@ -8,7 +8,7 @@
 //! `claude` usa Claude Code. `finto` non usa nessuna AI: serve ai test e a provare l'app.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -208,6 +208,9 @@ impl Interruttore {
 
 pub const MESSAGGIO_INTERROTTO: &str = "Interrotto.";
 
+/// Callback thread-safe per ricevere righe di avanzamento live mentre l'agente lavora.
+pub type Osservatore = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Richiesta per generare (o aggiornare) la Roadmap a partire dal GDD.
 pub struct RichiestaRoadmap<'a> {
     pub gdd: &'a str,
@@ -334,6 +337,8 @@ pub trait Agente: Send {
     fn nome(&self) -> String;
     /// Dà all'agente l'interruttore da guardare mentre lavora. Chi non sa fermarsi lo ignora.
     fn imposta_interruttore(&mut self, _interruttore: Interruttore) {}
+    /// Dà all'agente un osservatore per ricevere aggiornamenti live (file letti/modificati, comandi eseguiti).
+    fn imposta_osservatore(&mut self, _osservatore: Osservatore) {}
     fn capisci(&mut self, richiesta: &RichiestaCapisci) -> Esito<RispostaCapisci>;
     /// Toglie dal codice di tutto il progetto ogni traccia di ciò che la persona ha tolto dalle pagine.
     fn pulisci(&mut self, richiesta: &RichiestaPulizia) -> Esito<()>;
@@ -427,6 +432,19 @@ pub fn esegui_interrompibile(
     attesa: Duration,
     interruttore: Option<&Interruttore>,
 ) -> Uscita {
+    esegui_con_righe(programma, argomenti, cartella, ingresso, attesa, interruttore, None)
+}
+
+/// Come [`esegui_interrompibile`], ma notifica in tempo reale ogni riga emessa su `stdout`.
+pub fn esegui_con_righe(
+    programma: &str,
+    argomenti: &[String],
+    cartella: Option<&Path>,
+    ingresso: &str,
+    attesa: Duration,
+    interruttore: Option<&Interruttore>,
+    su_riga: Option<Box<dyn FnMut(&str) + Send>>,
+) -> Uscita {
     let mut comando = Command::new(trova_programma(programma));
     comando.args(argomenti).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(c) = cartella {
@@ -452,17 +470,37 @@ pub fn esegui_interrompibile(
             let _ = stdin.write_all(testo.as_bytes());
         })
     });
-    let lettore = |flusso: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut dati = Vec::new();
-            if let Some(mut f) = flusso {
-                let _ = f.read_to_end(&mut dati);
+    let stdout_pipe = figlio.stdout.take();
+    let fuori = std::thread::spawn(move || {
+        let mut raccolto = String::new();
+        if let Some(pipe) = stdout_pipe {
+            let mut lettore = BufReader::new(pipe);
+            let mut su_riga = su_riga;
+            let mut riga = String::new();
+            loop {
+                riga.clear();
+                match lettore.read_line(&mut riga) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if let Some(cb) = su_riga.as_mut() {
+                            cb(riga.trim_end_matches(['\r', '\n']));
+                        }
+                        raccolto.push_str(&riga);
+                    }
+                    Err(_) => break,
+                }
             }
-            String::from_utf8_lossy(&dati).into_owned()
-        })
-    };
-    let fuori = lettore(figlio.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let errori = lettore(figlio.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+        }
+        raccolto
+    });
+    let stderr_pipe = figlio.stderr.take();
+    let errori = std::thread::spawn(move || {
+        let mut dati = Vec::new();
+        if let Some(mut f) = stderr_pipe {
+            let _ = f.read_to_end(&mut dati);
+        }
+        String::from_utf8_lossy(&dati).into_owned()
+    });
 
     let inizio = Instant::now();
     let mut scaduto = false;
@@ -615,15 +653,26 @@ pub fn argomenti_di_lavoro(profilo: &dyn Profilo, config: &Config) -> Esito<Vec<
 
 impl ClaudeAgente {
     fn chiama(&self, lavoro: TipoLavoro, argomenti: &[String], testo: &str, cartella: &Path) -> Esito<String> {
+        self.chiama_con_attesa(lavoro, attesa_per(lavoro), argomenti, testo, cartella)
+    }
+
+    fn chiama_con_attesa(
+        &self,
+        lavoro: TipoLavoro,
+        attesa: Duration,
+        argomenti: &[String],
+        testo: &str,
+        cartella: &Path,
+    ) -> Esito<String> {
         let mut tutti: Vec<String> =
             vec!["-p".into(), "--output-format".into(), "text".into(), "--no-session-persistence".into()];
         tutti.extend(argomenti_modello(&self.config, lavoro, self.modello_forzato.as_deref())?);
         tutti.extend(argomenti.iter().cloned());
-        let r = esegui_interrompibile(&self.comando, &tutti, Some(cartella), testo, attesa_per(lavoro), self.interruttore.as_ref());
+        let r = esegui_interrompibile(&self.comando, &tutti, Some(cartella), testo, attesa, self.interruttore.as_ref());
         if r.errori.ends_with("Tempo scaduto.") {
             return Err(Errore(format!(
                 "L'agente non ha finito entro {} minuti, e l'ho fermato. Riprova: il lavoro già fatto dall'engine (compilazione) resta, quindi la seconda volta è più veloce.",
-                attesa_per(lavoro).as_secs() / 60
+                attesa.as_secs() / 60
             )));
         }
         if self.interruttore.as_ref().map(|i| i.richiesto()).unwrap_or(false) {
@@ -752,7 +801,14 @@ impl Agente for ClaudeAgente {
             }
         }
         let lavoro = if r.da_diff { TipoLavoro::Codice } else { TipoLavoro::Chat };
-        let testo = self.chiama(lavoro, &argomenti, &prompt::lavora_su_codice(r)?, r.dir_build)?;
+        // Anche dalla chat l'agente modifica e compila codice reale: concediamo l'attesa da lavoro su codice (60 min).
+        let testo = self.chiama_con_attesa(
+            lavoro,
+            attesa_per(TipoLavoro::Codice),
+            &argomenti,
+            &prompt::lavora_su_codice(r)?,
+            r.dir_build,
+        )?;
         match estrai_json::<RispostaCodice>(&testo) {
             Ok(parsed)
                 if !parsed.risposta.trim().is_empty()
@@ -786,6 +842,133 @@ pub struct AgyAgente {
     config: ConfigAgente,
     modello_forzato: Option<String>,
     interruttore: Option<Interruttore>,
+    osservatore: Option<Osservatore>,
+}
+
+fn nome_breve_percorso(p: &str) -> String {
+    let pulito = p.trim();
+    let parti: Vec<&str> = pulito.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    match parti.as_slice() {
+        [.., a, b] => format!("{a}/{b}"),
+        [solo] => (*solo).to_string(),
+        [] => pulito.to_string(),
+    }
+}
+
+/// Traduce una riga JSONL di `agy --output-format stream-json` in una frase breve leggibile nella UI.
+fn descrivi_evento_agy(riga: &str, ultimo_step_risposta: &mut Option<u64>) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(riga).ok()?;
+    match val.get("event").and_then(|v| v.as_str()) {
+        Some("init") => {
+            let modello = val.pointer("/init/model").and_then(|v| v.as_str()).unwrap_or("agy");
+            Some(format!("Avviato agy ({modello})…"))
+        }
+        Some("step_update") => {
+            let su = val.get("step_update")?;
+            let stato = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            let tipo = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+            if tipo == "tool" && stato == "ACTIVE" {
+                let tool = su.get("tool_name").and_then(|v| v.as_str()).unwrap_or("strumento");
+                let params = su.pointer("/tool_info/parameters");
+                let percorso = params
+                    .and_then(|p| {
+                        p.get("Path")
+                            .or_else(|| p.get("TargetFile"))
+                            .or_else(|| p.get("FilePath"))
+                            .or_else(|| p.get("AbsolutePath"))
+                            .or_else(|| p.get("DirectoryPath"))
+                            .or_else(|| p.get("SearchPath"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .map(nome_breve_percorso);
+                return Some(match tool {
+                    "read_file" | "view_file" => match percorso {
+                        Some(p) => format!("📖 Leggo {p}"),
+                        None => "📖 Leggo un file…".to_string(),
+                    },
+                    "edit_file" | "replace_file_content" | "multi_replace_file_content" | "write_file" | "write_to_file" => {
+                        match percorso {
+                            Some(p) => format!("✏️ Modifico {p}"),
+                            None => "✏️ Modifico il codice…".to_string(),
+                        }
+                    }
+                    "run_command" => {
+                        let cmd = params
+                            .and_then(|p| p.get("CommandLine").or_else(|| p.get("command")))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let breve: String = cmd.chars().take(58).collect();
+                        if breve.is_empty() {
+                            "⚙️ Eseguo un comando…".to_string()
+                        } else {
+                            format!("⚙️ Eseguo: {breve}")
+                        }
+                    }
+                    "grep_search" | "find_by_name" | "list_dir" => match percorso {
+                        Some(p) => format!("🔍 Esploro {p}"),
+                        None => "🔍 Cerco nel codice…".to_string(),
+                    },
+                    altro => format!("🔧 {altro}"),
+                });
+            }
+            if tipo == "agent_response" && stato == "ACTIVE" {
+                let idx = su.get("step_index").and_then(|v| v.as_u64());
+                if *ultimo_step_risposta != idx {
+                    *ultimo_step_risposta = idx;
+                    return Some("💬 Elaboro la risposta…".to_string());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Ricava la risposta finale dall'output JSONL di `agy --output-format stream-json`.
+fn estrai_risposta_stream_agy(uscita: &str) -> Result<String, String> {
+    let mut finale: Option<String> = None;
+    let mut delta = String::new();
+    let mut parsed_any = false;
+    for riga in uscita.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(riga) else { continue };
+        parsed_any = true;
+        match val.get("event").and_then(|v| v.as_str()) {
+            Some("result") => {
+                if let Some(res) = val.get("result") {
+                    let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("SUCCESS");
+                    if status != "SUCCESS" {
+                        let err = res
+                            .get("error")
+                            .or_else(|| res.get("message"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(status);
+                        return Err(err.to_string());
+                    }
+                    if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+                        finale = Some(resp.to_string());
+                    }
+                }
+            }
+            Some("step_update") => {
+                if val.pointer("/step_update/step_type").and_then(|v| v.as_str()) == Some("agent_response") {
+                    if let Some(d) = val.pointer("/step_update/text_delta").and_then(|v| v.as_str()) {
+                        delta.push_str(d);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(resp) = finale {
+        Ok(resp)
+    } else if !delta.trim().is_empty() {
+        Ok(delta)
+    } else if !parsed_any {
+        Ok(uscita.to_string())
+    } else {
+        Ok(String::new())
+    }
 }
 
 /// Gli argomenti per `agy` quando lavora sul codice nella cartella di build.
@@ -805,9 +988,20 @@ pub fn argomenti_lavoro_agy(profilo: &dyn Profilo, config: &Config) -> Esito<Vec
 
 impl AgyAgente {
     fn chiama(&self, lavoro: TipoLavoro, argomenti: &[String], testo: &str, cartella: &Path) -> Esito<String> {
+        self.chiama_con_attesa(lavoro, attesa_per(lavoro), argomenti, testo, cartella)
+    }
+
+    fn chiama_con_attesa(
+        &self,
+        lavoro: TipoLavoro,
+        attesa: Duration,
+        argomenti: &[String],
+        testo: &str,
+        cartella: &Path,
+    ) -> Esito<String> {
         let mut tutti: Vec<String> = vec![
             "--output-format".into(),
-            "text".into(),
+            "stream-json".into(),
             "--disable-slash-commands".into(),
         ];
         tutti.extend(argomenti_modello(&self.config, lavoro, self.modello_forzato.as_deref())?);
@@ -833,7 +1027,17 @@ impl AgyAgente {
             temp_prompt = Some(file_tmp);
         }
 
-        let r = esegui_interrompibile(&self.comando, &tutti, Some(cartella), "", attesa_per(lavoro), self.interruttore.as_ref());
+        let osservatore = self.osservatore.clone();
+        let su_riga: Option<Box<dyn FnMut(&str) + Send>> = osservatore.map(|oss| {
+            let mut ultimo_step: Option<u64> = None;
+            Box::new(move |riga: &str| {
+                if let Some(msg) = descrivi_evento_agy(riga, &mut ultimo_step) {
+                    oss(&msg);
+                }
+            }) as Box<dyn FnMut(&str) + Send>
+        });
+
+        let r = esegui_con_righe(&self.comando, &tutti, Some(cartella), "", attesa, self.interruttore.as_ref(), su_riga);
         if let Some(f) = temp_prompt {
             let _ = fs::remove_file(f);
         }
@@ -841,7 +1045,7 @@ impl AgyAgente {
         if r.errori.ends_with("Tempo scaduto.") {
             return Err(Errore(format!(
                 "Antigravity CLI (agy) non ha finito entro {} minuti, e l'ho fermato. Riprova.",
-                attesa_per(lavoro).as_secs() / 60
+                attesa.as_secs() / 60
             )));
         }
         if self.interruttore.as_ref().map(|i| i.richiesto()).unwrap_or(false) {
@@ -858,7 +1062,11 @@ impl AgyAgente {
             let breve: String = messaggio.chars().take(500).collect();
             return Err(Errore(format!("Antigravity CLI (agy) si è fermato con un errore: {breve}")));
         }
-        if r.uscita.trim().is_empty() {
+        let estratta = match estrai_risposta_stream_agy(&r.uscita) {
+            Ok(testo) => testo,
+            Err(err) => return Err(Errore(format!("Antigravity CLI (agy) ha restituito un errore: {err}"))),
+        };
+        if estratta.trim().is_empty() {
             let err = r.errori.trim();
             if !err.is_empty() {
                 let breve: String = err.chars().take(500).collect();
@@ -866,7 +1074,7 @@ impl AgyAgente {
             }
             return Err(Errore::nuovo("Antigravity CLI (agy) ha terminato senza produrre nessuna risposta."));
         }
-        Ok(r.uscita)
+        Ok(estratta)
     }
 
     fn chiedi(&self, lavoro: TipoLavoro, testo: &str, cartelle: &[PathBuf]) -> Esito<String> {
@@ -890,6 +1098,10 @@ impl AgyAgente {
 impl Agente for AgyAgente {
     fn imposta_interruttore(&mut self, interruttore: Interruttore) {
         self.interruttore = Some(interruttore);
+    }
+
+    fn imposta_osservatore(&mut self, osservatore: Osservatore) {
+        self.osservatore = Some(osservatore);
     }
 
     fn nome(&self) -> String {
@@ -967,7 +1179,14 @@ impl Agente for AgyAgente {
             }
         }
         let lavoro = if r.da_diff { TipoLavoro::Codice } else { TipoLavoro::Chat };
-        let testo = self.chiama(lavoro, &argomenti, &prompt::lavora_su_codice(r)?, r.dir_build)?;
+        // Anche dalla chat l'agente modifica e compila codice reale: concediamo l'attesa da lavoro su codice (60 min).
+        let testo = self.chiama_con_attesa(
+            lavoro,
+            attesa_per(TipoLavoro::Codice),
+            &argomenti,
+            &prompt::lavora_su_codice(r)?,
+            r.dir_build,
+        )?;
         match estrai_json::<RispostaCodice>(&testo) {
             Ok(parsed)
                 if !parsed.risposta.trim().is_empty()
@@ -1502,6 +1721,7 @@ pub fn crea_agente(config: &Config, tipo: Option<&str>, modello: Option<&str>) -
             config: da_config,
             modello_forzato: modello.map(str::to_string),
             interruttore: None,
+            osservatore: None,
         })),
         altro => Err(Errore(format!(
             "Agente sconosciuto: \"{altro}\". Quelli disponibili sono: agy, claude, finto."

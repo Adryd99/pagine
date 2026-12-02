@@ -34,6 +34,10 @@ pub fn barra(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
                 sessione.stato_lavoro.as_str()
             };
             ui.label(RichText::new(msg).strong().size(13.0));
+            if let Some(inizio) = sessione.inizio_lavoro {
+                let sec = inizio.elapsed().as_secs();
+                tenue(ui, tema, format!("{:02}:{:02}", sec / 60, sec % 60));
+            }
             if sessione.interruzione_richiesta() {
                 ui.label(RichText::new(t("Interrompo…")).color(tema.avviso));
             } else if ui
@@ -105,6 +109,16 @@ pub fn barra(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
         if let Some(errore) = &sessione.errore_build {
             riquadro(ui, tema.fondo_errore, |ui| {
                 ui.add(egui::Label::new(RichText::new(errore).color(tema.errore)).wrap());
+            });
+            ui.add_space(4.0);
+        }
+
+        if in_build && !sessione.log_lavoro.is_empty() {
+            riquadro(ui, tema.incavo, |ui| {
+                let inizio = sessione.log_lavoro.len().saturating_sub(12);
+                for riga in &sessione.log_lavoro[inizio..] {
+                    ui.add(egui::Label::new(RichText::new(riga).color(tema.tenue).size(12.0)).wrap());
+                }
             });
             ui.add_space(4.0);
         }
