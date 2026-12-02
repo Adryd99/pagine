@@ -5,7 +5,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, Response, 
 use pagine_motore::blocco::Stato;
 
 use crate::icone::{self, Strumento, LATO};
-use crate::lingua::{inglese, motivo_stato, nome_stato, t, t_dinamico};
+use crate::lingua::{inglese, nome_stato, t, t_dinamico};
 use crate::pezzi::Azione;
 use crate::stato::{Selezione, Sessione};
 use crate::tema::{colore_dominio, Tema};
@@ -44,6 +44,9 @@ pub fn striscia(ui: &mut Ui, tema: &Tema, sessione: &Sessione, azioni: &mut Vec<
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.vertical_centered(|ui| {
         ui.add_space(2.0);
+        if pulsante_striscia(ui, tema, Strumento::Roadmap, t("Init & Roadmap"), sessione.selezione == Selezione::Roadmap).clicked() {
+            azioni.push(Azione::Scegli(Selezione::Roadmap));
+        }
         let su_pagina = matches!(sessione.selezione, Selezione::Pagina(_) | Selezione::Nuova(_));
         pulsante_striscia(ui, tema, Strumento::Albero, t("Progetto"), su_pagina);
         if pulsante_striscia(ui, tema, Strumento::Mappa, t("Mappa"), sessione.selezione == Selezione::Mappa).clicked() {
@@ -71,6 +74,9 @@ pub fn striscia(ui: &mut Ui, tema: &Tema, sessione: &Sessione, azioni: &mut Vec<
         }
         if pulsante_striscia(ui, tema, Strumento::Ingranaggio, t("Impostazioni dell'agente"), sessione.impostazioni.is_some()).clicked() {
             azioni.push(Azione::ApriImpostazioni);
+        }
+        if pulsante_striscia(ui, tema, Strumento::Esporta, t("Esporta il progetto in un solo testo, senza codice"), false).clicked() {
+            azioni.push(Azione::Esporta);
         }
     });
 }
@@ -265,14 +271,32 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
                 continue;
             }
             for pagina in pagine {
-                let (stato, motivo) = quadro.stati.get(&pagina.id).cloned().unwrap_or((Stato::Scritta, String::new()));
-                let segno = match quadro.riepilogo_attuale(&pagina.id) {
-                    Some(r) if !r.domande.is_empty() => Some(("?", tema.avviso)),
-                    Some(r) if !r.confermato => Some(("•", tema.accento)),
-                    _ => None,
+                let diff_voce = quadro.diff.voce(&pagina.id);
+                let stato = if pagina.documento {
+                    Stato::Documento
+                } else if let Some(d) = diff_voce {
+                    match d.azione {
+                        pagine_motore::snapshot::AzioneDiff::Aggiunta => Stato::Scritta,
+                        _ => Stato::DaRivedere,
+                    }
+                } else {
+                    Stato::Costruita
                 };
-                let motivo = motivo_stato(&motivo);
-                let suggerimento = if motivo.is_empty() { nome_stato(stato).to_string() } else { format!("{}: {motivo}", nome_stato(stato)) };
+                let segno = if pagina.documento {
+                    None
+                } else {
+                    diff_voce.map(|d| match d.azione {
+                        pagine_motore::snapshot::AzioneDiff::Aggiunta => ("+", tema.accento),
+                        _ => ("•", tema.avviso),
+                    })
+                };
+                let suggerimento = if pagina.documento {
+                    t("Documento").to_string()
+                } else if let Some(d) = diff_voce {
+                    t_dinamico(d.azione.nome())
+                } else {
+                    t("Sincronizzata").to_string()
+                };
                 if riga(ui, tema, Riga {
                     livello: 2,
                     freccia: None,

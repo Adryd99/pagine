@@ -10,8 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::agenti::{
-    esegui, Agente, Interruttore, PaginaCostruita, RichiestaCapisci, RichiestaCoordina, RichiestaLavoro, MESSAGGIO_INTERROTTO,
+    esegui, Agente, Interruttore, PaginaCostruita, RichiestaCapisci, RichiestaCoordina, RichiestaLavoro, RichiestaPulizia,
+    MESSAGGIO_INTERROTTO,
 };
+use crate::chat::{leggi_ritocchi, scrivi_ritocchi};
 use crate::guida::{guida_attuale, impronta_progetto, leggi_guida, scrivi_guida, Guida};
 use crate::blocco::{
     Blocco, ID_INSIEME, allinea_spostamenti, leggi_blocco, leggi_riepilogo, pagine_rimosse, piano, scrivi_blocco, scrivi_riepilogo, Riepilogo,
@@ -28,8 +30,13 @@ type Foto = BTreeMap<String, Vec<u8>>;
 
 // ---------------------------------------------------------------- file della build
 
-/// Dove sta il codice: di solito `<progetto>/build`, ma un profilo può deciderlo.
+/// Dove sta il codice: se `config.codice` è impostato (progetto importato) usa quella cartella,
+/// altrimenti chiede al profilo (di solito `<progetto>/build` o `<ferro>/games/<gioco>`).
 pub fn dir_build_di(radice: &Path, profilo: &dyn Profilo, config: &Config) -> Esito<PathBuf> {
+    if let Some(codice) = config.codice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(codice);
+        return Ok(if p.is_absolute() { p } else { radice.join(p) });
+    }
     profilo.cartella_build(radice, config)
 }
 
@@ -285,6 +292,8 @@ pub enum Evento {
     /// Pagine che la build riprende: mentre lavorava, la persona ha risposto alle domande
     /// o confermato il riepilogo. Si aggiungono in fondo all'elenco.
     Aggiunte { pagine: Vec<String> },
+    /// Dopo un ritocco alle pagine, il coordinatore toglie dal codice di tutti i moduli ciò che non c'è più.
+    Pulizia,
     /// Il coordinatore sta leggendo tutto il progetto per scrivere la guida comune.
     Coordinamento,
     /// La guida comune è pronta.
@@ -303,6 +312,7 @@ impl Evento {
                 Some(format!("{pagina}: {}", passo.descrizione(*tentativo).to_lowercase()))
             }
             Evento::Fatta { .. } => None,
+            Evento::Pulizia => Some("Il coordinatore toglie dal codice ciò che hai rimosso dalle pagine, in tutto il progetto".to_string()),
             Evento::Coordinamento => Some("Il coordinatore legge tutto il progetto e scrive la guida comune".to_string()),
             Evento::GuidaPronta => Some("Guida comune pronta".to_string()),
             Evento::Aggiunte { pagine } if pagine.len() == 1 && pagine[0] == ID_INSIEME => {
@@ -528,6 +538,34 @@ pub fn build_interrompibile(
     }
     scrivi_blocco(&radice, &blocco)?;
     sincronizza_supporto(&radice, None)?;
+
+    // Se la persona ha tolto o cambiato qualcosa, prima di tutto si ripulisce il codice di tutto il progetto.
+    // Senza questo passo un modulo resterebbe appeso a ciò che non esiste più, e nessun controllo passerebbe.
+    let ritocchi = leggi_ritocchi(&radice)?;
+    if !ritocchi.is_empty() && !fermata() {
+        if blocco.pagine.values().any(|v| v.impronta.is_some()) {
+            log(Evento::Pulizia);
+            let esito = agente.pulisci(&RichiestaPulizia {
+                ritocchi: &ritocchi,
+                eliminate: &resoconto.rimosse,
+                profilo,
+                config: &progetto.config,
+                dir_build: &dir_build,
+            });
+            // I file del motore tornano com'erano, qualunque cosa sia successa.
+            sincronizza_supporto(&radice, None)?;
+            match esito {
+                Ok(()) => {}
+                Err(_) if fermata() => {
+                    resoconto.interrotta = true;
+                    log(Evento::Interrotta);
+                    return Ok(resoconto);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        scrivi_ritocchi(&radice, &[])?;
+    }
 
     // La build fa più giri. Dopo il primo, riprende le pagine che si erano fermate per una domanda
     // o per una conferma, se nel frattempo la persona ha risposto o confermato.
@@ -844,16 +882,20 @@ pub struct Struttura {
 }
 
 /// Cartelle che non fanno parte del codice prodotto e possono essere enormi.
-const CARTELLE_SALTATE: [&str; 4] = ["target", ".git", "node_modules", ".godot"];
+const CARTELLE_SALTATE: [&str; 6] = ["target", ".git", "node_modules", ".godot", ".pagine", "dist"];
 
-fn elenca_in(dir: &Path, base: &Path, trovati: &mut Vec<(String, u64)>) -> Esito<()> {
+fn elenca_in(dir: &Path, base: &Path, salta_metadati_pagine: bool, trovati: &mut Vec<(String, u64)>) -> Esito<()> {
+    let radice = dir == base;
     for voce in fs::read_dir(dir)? {
         let voce = voce?;
         let percorso = voce.path();
         let nome = voce.file_name().to_string_lossy().into_owned();
+        if salta_metadati_pagine && radice && matches!(nome.as_str(), "pagine" | "progetto.json" | "valori.json") {
+            continue;
+        }
         if percorso.is_dir() {
             if !CARTELLE_SALTATE.contains(&nome.as_str()) {
-                elenca_in(&percorso, base, trovati)?;
+                elenca_in(&percorso, base, salta_metadati_pagine, trovati)?;
             }
         } else if percorso.is_file() {
             let rel = percorso.strip_prefix(base).unwrap_or(&percorso).to_string_lossy().replace('\\', "/");
@@ -890,7 +932,8 @@ pub fn struttura_build(radice: &Path) -> Esito<Struttura> {
     }
 
     let mut trovati = Vec::new();
-    elenca_in(&cartella, &cartella, &mut trovati)?;
+    let stessa_cartella = crate::progetto::assoluto(&cartella) == progetto.radice;
+    elenca_in(&cartella, &cartella, stessa_cartella, &mut trovati)?;
     trovati.sort();
     let file = trovati
         .into_iter()
@@ -958,7 +1001,8 @@ pub fn imposta_valore(radice: &Path, chiave_pagina: &str, chiave: &str, valore: 
     crate::progetto::scrivi_valori(&progetto.radice, &valori)?;
     // Si aggiorna la build solo se esiste già: non si crea nulla per un cursore.
     let profilo = profilo_di(&progetto.config)?;
-    if dir_build_di(&progetto.radice, profilo.as_ref(), &progetto.config)?.exists() {
+    let dir = dir_build_di(&progetto.radice, profilo.as_ref(), &progetto.config)?;
+    if dir.exists() && progetto.config.codice.is_none() {
         sincronizza_supporto(&progetto.radice, None)?;
     }
     Ok(())

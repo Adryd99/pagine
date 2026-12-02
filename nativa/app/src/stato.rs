@@ -11,11 +11,14 @@ use pagine_motore::agenti::{crea_agente, Interruttore, TipoLavoro};
 use pagine_motore::blocco::{allinea_spostamenti, leggi_blocco, leggi_riepilogo, piano, scrivi_blocco, stato_pagina, Blocco, Riepilogo, Stato};
 use pagine_motore::build::{self, EsitoBreve, Evento, Passo, Resoconto, Struttura};
 use pagine_motore::chat::{self, VoceChat};
+use pagine_motore::flusso::{self, EsitoAnalisi, EsitoBuildDiff, EsitoInit};
 use pagine_motore::guida::{impronta_progetto, leggi_guida};
 use pagine_motore::profili::profilo_di;
 use pagine_motore::progetto::{
     self, carica_progetto, leggi_config, leggi_valori, scrivi_config, ConfigAgente, Progetto, SceltaLavoro, Valori,
 };
+use pagine_motore::roadmap::{self, Roadmap, StatoTraguardo};
+use pagine_motore::snapshot::{self, DiffProgetto};
 use pagine_motore::{Errore, Esito};
 
 /// La casella in cui si risponde alla domanda numero `indice` del riepilogo di una pagina.
@@ -45,6 +48,12 @@ pub struct Quadro {
     pub guida: Option<(String, bool)>,
     /// Le pagine sono tutte costruite, ma il gioco intero va (ri)messo insieme.
     pub insieme_da_fare: bool,
+    /// La roadmap viva generata dal GDD, se presente.
+    pub roadmap: Option<Roadmap>,
+    /// Il contenuto del GDD (`documenti/gdd`), se presente.
+    pub gdd: Option<String>,
+    /// Diff esatto tra le pagine attuali e l'ultimo snapshot sincronizzato col codice.
+    pub diff: DiffProgetto,
 }
 
 pub fn carica_quadro(radice: &Path, agente_forzato: Option<&str>) -> Esito<Quadro> {
@@ -70,9 +79,15 @@ pub fn carica_quadro(radice: &Path, agente_forzato: Option<&str>) -> Esito<Quadr
         .unwrap_or_else(|_| Struttura { cartella: PathBuf::new(), esiste: false, file: Vec::new() });
     let impronta = impronta_progetto(&progetto);
     let guida = leggi_guida(&progetto.radice)?.map(|g| (g.testo, g.impronta == impronta));
+    let roadmap = roadmap::leggi_roadmap(&progetto.radice)?;
+    let gdd = roadmap::leggi_gdd(&progetto.radice)?;
+    let diff = snapshot::calcola_diff(&progetto.radice)?;
     Ok(Quadro {
         insieme_da_fare: build::serve_insieme(&progetto, &blocco).unwrap_or(false),
         guida,
+        roadmap,
+        gdd,
+        diff,
         struttura,
         da_costruire: piano(&progetto, &blocco),
         valori: leggi_valori(&progetto.radice)?,
@@ -104,6 +119,7 @@ impl Quadro {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Selezione {
+    Roadmap,
     Mappa,
     Valori,
     /// La struttura del codice prodotto.
@@ -135,6 +151,7 @@ pub struct Scelta {
 
 /// Le impostazioni dell'agente mentre vengono modificate, prima di salvarle.
 pub struct BozzaAgente {
+    pub tipo: String,
     pub generale: Scelta,
     pub lavori: Vec<(TipoLavoro, Scelta)>,
 }
@@ -147,6 +164,10 @@ fn opzione(testo: &str) -> Option<String> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Lavoro {
     Build,
+    BuildDiff,
+    AnalizzaCodice,
+    InitGdd(String),
+    RigeneraRoadmap,
     Capisci(String),
     Chat { testo: String, allegati: Vec<PathBuf> },
 }
@@ -170,6 +191,8 @@ pub struct Avanzamento {
     pub passo_da: Instant,
     /// Da quando lavora il coordinatore, finché lavora.
     pub coordinatore_da: Option<Instant>,
+    /// Il coordinatore sta ripulendo il codice dopo un ritocco, non scrivendo la guida.
+    pub pulizia: bool,
     /// Quando è cominciata la pagina in corso.
     pagina_da: Instant,
     /// Quanto sono durate le pagine arrivate fino in fondo: servono a stimare il tempo che manca.
@@ -186,6 +209,7 @@ impl Avanzamento {
             inizio: Instant::now(),
             passo_da: Instant::now(),
             coordinatore_da: None,
+            pulizia: false,
             pagina_da: Instant::now(),
             durate: Vec::new(),
         }
@@ -224,6 +248,10 @@ impl Avanzamento {
     fn applica(&mut self, evento: &Evento) {
         match evento {
             Evento::Riga(_) | Evento::Interrotta => {}
+            Evento::Pulizia => {
+                self.coordinatore_da = Some(Instant::now());
+                self.pulizia = true;
+            }
             Evento::Coordinamento => self.coordinatore_da = Some(Instant::now()),
             Evento::GuidaPronta => self.coordinatore_da = None,
             // Pagine riprese: si aggiungono in fondo, con un posto nuovo.
@@ -231,6 +259,11 @@ impl Avanzamento {
                 self.pagine.extend(pagine.iter().map(|p| (p.clone(), FasePagina::InAttesa)));
             }
             Evento::Piano { pagine } => {
+                // Il piano arriva a pulizia finita.
+                if self.pulizia {
+                    self.pulizia = false;
+                    self.coordinatore_da = None;
+                }
                 self.pagine = pagine.iter().map(|p| (p.clone(), FasePagina::InAttesa)).collect();
             }
             Evento::Passo { indice, passo, tentativo, .. } => {
@@ -261,8 +294,12 @@ impl Avanzamento {
 
 enum Messaggio {
     Riga(String),
+    StatoLavoro(String),
     Evento(Evento),
     Build(Result<Resoconto, String>),
+    BuildDiff(Result<EsitoBuildDiff, String>),
+    AnalisiCodice(Result<EsitoAnalisi, String>),
+    InitGdd(Result<EsitoInit, String>),
     Capito(Result<(), String>),
     Archiviato(Result<VoceChat, String>),
 }
@@ -299,6 +336,14 @@ pub struct Sessione {
     pub impostazioni: Option<BozzaAgente>,
     /// Le risposte che si stanno scrivendo alle domande dell'agente, una per casella.
     pub risposte: BTreeMap<String, String>,
+    /// Traguardo della Roadmap agganciato alla Chat: `(id, titolo)`.
+    pub traguardo_attivo: Option<(String, String)>,
+    /// Bozza del GDD nella schermata Init.
+    pub bozza_gdd: String,
+    /// Esito dell'ultima Build chirurgica da Diff manuale.
+    pub esito_diff: Option<EsitoBuildDiff>,
+    /// Breve frase di stato mentre lavora l'agente (chat, build diff, init).
+    pub stato_lavoro: String,
     agente_forzato: Option<String>,
     tx: Sender<Messaggio>,
     rx: Receiver<Messaggio>,
@@ -307,11 +352,12 @@ pub struct Sessione {
 impl Sessione {
     pub fn apri(radice: &Path, agente_forzato: Option<String>) -> Esito<Self> {
         let quadro = carica_quadro(radice, agente_forzato.as_deref())?;
+        let bozza_gdd = quadro.gdd.clone().unwrap_or_default();
         let (tx, rx) = channel();
         Ok(Sessione {
             radice: quadro.progetto.radice.clone(),
             quadro,
-            selezione: Selezione::Mappa,
+            selezione: Selezione::Roadmap,
             editor: None,
             chiusi: BTreeSet::new(),
             nuova_pagina: None,
@@ -330,6 +376,10 @@ impl Sessione {
             da_eliminare: None,
             impostazioni: None,
             risposte: BTreeMap::new(),
+            traguardo_attivo: None,
+            bozza_gdd,
+            esito_diff: None,
+            stato_lavoro: String::new(),
             agente_forzato,
             tx,
             rx,
@@ -392,14 +442,26 @@ impl Sessione {
             }));
         }
         chat::scrivi_testo_pagina(&self.radice, &id, &editor.testo)?;
+        let _ = flusso::notifica_modifica_manuale(&self.radice, &id);
         self.ricarica()?;
         self.scegli(Selezione::Pagina(id))
     }
 
     pub fn elimina_pagina(&mut self, id: &str) -> Esito<()> {
         chat::cancella_pagina(&self.radice, id)?;
-        self.selezione = Selezione::Mappa;
+        let _ = flusso::notifica_modifica_manuale(&self.radice, id);
+        self.selezione = Selezione::Roadmap;
         self.editor = None;
+        self.ricarica()
+    }
+
+    pub fn imposta_stato_traguardo(&mut self, id: &str, stato: StatoTraguardo) -> Esito<()> {
+        roadmap::imposta_stato_traguardo(&self.radice, id, stato)?;
+        self.ricarica()
+    }
+
+    pub fn allinea_snapshot(&mut self) -> Esito<()> {
+        snapshot::salva_snapshot(&self.radice)?;
         self.ricarica()
     }
 
@@ -422,7 +484,13 @@ impl Sessione {
     pub fn apri_impostazioni(&mut self) -> Esito<()> {
         let agente = leggi_config(&self.radice)?.agente.unwrap_or_default();
         let testo = |v: &Option<String>| v.clone().unwrap_or_default();
+        let tipo = match agente.tipo.as_deref().map(str::trim) {
+            Some("agy" | "antigravity" | "gemini") => "agy".to_string(),
+            Some(altro) if !altro.is_empty() => altro.to_string(),
+            _ => "claude".to_string(),
+        };
         self.impostazioni = Some(BozzaAgente {
+            tipo,
             generale: Scelta { modello: testo(&agente.modello), impegno: testo(&agente.impegno) },
             lavori: TipoLavoro::TUTTI
                 .iter()
@@ -444,6 +512,7 @@ impl Sessione {
         let Some(bozza) = self.impostazioni.take() else { return Ok(()) };
         let mut config = leggi_config(&self.radice)?;
         let agente = config.agente.get_or_insert_with(ConfigAgente::default);
+        agente.tipo = opzione(&bozza.tipo);
         agente.modello = opzione(&bozza.generale.modello);
         agente.impegno = opzione(&bozza.generale.impegno);
         for (lavoro, scelta) in &bozza.lavori {
@@ -492,6 +561,23 @@ impl Sessione {
             self.build_aperta = true;
             self.avanzamento = Some(Avanzamento::nuovo());
             self.interruttore = Some(Interruttore::nuovo());
+        } else if matches!(
+            lavoro,
+            Lavoro::BuildDiff | Lavoro::AnalizzaCodice | Lavoro::InitGdd(_) | Lavoro::RigeneraRoadmap
+        ) {
+            self.righe_build.clear();
+            self.esito_diff = None;
+            self.errore_build = None;
+            self.interruttore = Some(Interruttore::nuovo());
+            self.stato_lavoro = match &lavoro {
+                Lavoro::BuildDiff => "Applico le modifiche delle pagine al codice…".to_string(),
+                Lavoro::AnalizzaCodice => "Analizzo il codice esistente ed estraggo le pagine…".to_string(),
+                Lavoro::InitGdd(_) | Lavoro::RigeneraRoadmap => "Genero la roadmap dal GDD…".to_string(),
+                _ => String::new(),
+            };
+        } else if matches!(lavoro, Lavoro::Chat { .. }) {
+            self.interruttore = Some(Interruttore::nuovo());
+            self.stato_lavoro = "L'agente sta lavorando…".to_string();
         }
         self.in_corso = Some(lavoro.clone());
 
@@ -500,7 +586,7 @@ impl Sessione {
         let auto = self.conferma_da_solo;
         let interruttore = self.interruttore.clone();
         let solo = self.build_solo.clone();
-        // La pagina aperta in questo momento: dà un argomento alla chat.
+        let traguardo_id = self.traguardo_attivo.as_ref().map(|(id, _)| id.clone());
         let aperta = match &self.selezione {
             Selezione::Pagina(id) => Some(id.clone()),
             _ => None,
@@ -514,10 +600,18 @@ impl Sessione {
             };
             let agente = leggi_config(&radice).and_then(|config| crea_agente(&config, forzato.as_deref(), None));
             let mut agente = match agente {
-                Ok(a) => a,
+                Ok(mut a) => {
+                    if let Some(i) = &interruttore {
+                        a.imposta_interruttore(i.clone());
+                    }
+                    a
+                }
                 Err(e) => {
                     manda(match lavoro {
                         Lavoro::Build => Messaggio::Build(Err(e.0)),
+                        Lavoro::BuildDiff => Messaggio::BuildDiff(Err(e.0)),
+                        Lavoro::AnalizzaCodice => Messaggio::AnalisiCodice(Err(e.0)),
+                        Lavoro::InitGdd(_) | Lavoro::RigeneraRoadmap => Messaggio::InitGdd(Err(e.0)),
                         Lavoro::Capisci(_) => Messaggio::Capito(Err(e.0)),
                         Lavoro::Chat { .. } => Messaggio::Archiviato(Err(e.0)),
                     });
@@ -541,12 +635,47 @@ impl Sessione {
                     );
                     manda(Messaggio::Build(esito.map_err(|e| e.0)));
                 }
+                Lavoro::BuildDiff => {
+                    let esito = flusso::applica_diff_pagine(&radice, agente.as_mut(), &mut |riga| {
+                        manda(Messaggio::StatoLavoro(riga.to_string()));
+                        manda(Messaggio::Riga(riga.to_string()));
+                    })
+                    .map_err(|e| e.0);
+                    manda(Messaggio::BuildDiff(esito));
+                }
+                Lavoro::AnalizzaCodice => {
+                    let esito = flusso::estrai_da_codice(&radice, agente.as_mut(), &mut |riga| {
+                        manda(Messaggio::StatoLavoro(riga.to_string()));
+                        manda(Messaggio::Riga(riga.to_string()));
+                    })
+                    .map_err(|e| e.0);
+                    manda(Messaggio::AnalisiCodice(esito));
+                }
+                Lavoro::InitGdd(testo) => {
+                    let esito = flusso::init_da_gdd(&radice, &testo, agente.as_mut()).map_err(|e| e.0);
+                    manda(Messaggio::InitGdd(esito));
+                }
+                Lavoro::RigeneraRoadmap => {
+                    let esito = flusso::rigenera_roadmap(&radice, agente.as_mut()).map_err(|e| e.0);
+                    manda(Messaggio::InitGdd(esito));
+                }
                 Lavoro::Capisci(id) => {
                     let esito = build::capisci(&radice, &id, agente.as_mut()).map(|_| ()).map_err(|e| e.0);
                     manda(Messaggio::Capito(esito));
                 }
                 Lavoro::Chat { testo, allegati } => {
-                    let esito = chat::archivia(&radice, &testo, agente.as_mut(), aperta.as_deref(), &allegati).map_err(|e| e.0);
+                    let esito = flusso::chat_sviluppa(
+                        &radice,
+                        &testo,
+                        aperta.as_deref(),
+                        traguardo_id.as_deref(),
+                        &allegati,
+                        agente.as_mut(),
+                        &mut |riga| {
+                            manda(Messaggio::StatoLavoro(riga.to_string()));
+                        },
+                    )
+                    .map_err(|e| e.0);
                     manda(Messaggio::Archiviato(esito));
                 }
             }
@@ -598,6 +727,7 @@ impl Sessione {
         while let Ok(messaggio) = self.rx.try_recv() {
             match messaggio {
                 Messaggio::Riga(riga) => self.righe_build.push(riga),
+                Messaggio::StatoLavoro(testo) => self.stato_lavoro = testo,
                 Messaggio::Evento(evento) => {
                     // La riga è scritta nella lingua dell'interfaccia.
                     if let Some(riga) = crate::lingua::riga_evento(&evento) {
@@ -626,9 +756,51 @@ impl Sessione {
                     self.in_corso = None;
                     self.avanzamento = None;
                     self.interruttore = None;
+                    self.stato_lavoro.clear();
                     match esito {
                         Ok(resoconto) => self.resoconto = Some(resoconto),
                         Err(e) => self.errore_build = Some(e),
+                    }
+                    if let Err(e) = self.ricarica_tutto() {
+                        errori.push(e.0);
+                    }
+                }
+                Messaggio::BuildDiff(esito) => {
+                    self.in_corso = None;
+                    self.interruttore = None;
+                    self.stato_lavoro.clear();
+                    self.build_aperta = true;
+                    match esito {
+                        Ok(res) => self.esito_diff = Some(res),
+                        Err(e) => self.errore_build = Some(e),
+                    }
+                    if let Err(e) = self.ricarica_tutto() {
+                        errori.push(e.0);
+                    }
+                }
+                Messaggio::AnalisiCodice(esito) => {
+                    self.in_corso = None;
+                    self.interruttore = None;
+                    self.stato_lavoro.clear();
+                    match esito {
+                        Ok(_) => {
+                            self.selezione = Selezione::Roadmap;
+                        }
+                        Err(e) => errori.push(e),
+                    }
+                    if let Err(e) = self.ricarica_tutto() {
+                        errori.push(e.0);
+                    }
+                }
+                Messaggio::InitGdd(esito) => {
+                    self.in_corso = None;
+                    self.interruttore = None;
+                    self.stato_lavoro.clear();
+                    match esito {
+                        Ok(_) => {
+                            self.selezione = Selezione::Roadmap;
+                        }
+                        Err(e) => errori.push(e),
                     }
                     if let Err(e) = self.ricarica_tutto() {
                         errori.push(e.0);
@@ -644,26 +816,19 @@ impl Sessione {
                     }
                 }
                 Messaggio::Archiviato(esito) => {
+                    self.interruttore = None;
+                    self.stato_lavoro.clear();
                     let (inviato, allegati) = match self.in_corso.take() {
                         Some(Lavoro::Chat { testo, allegati }) => (testo, allegati),
                         _ => (String::new(), Vec::new()),
                     };
                     match esito {
-                        Ok(voce) => {
-                            let unica = (voce.modifiche.len() == 1).then(|| voce.modifiche[0].pagina.clone());
+                        Ok(_voce) => {
                             if let Err(e) = self.ricarica_tutto() {
                                 errori.push(e.0);
                             }
-                            // Se il messaggio ha toccato una sola pagina, la si apre.
-                            let libero = self.editor.as_ref().map(|e| !e.modificato()).unwrap_or(true);
-                            if let (Some(id), true) = (unica, libero) {
-                                if let Err(e) = self.scegli(Selezione::Pagina(id)) {
-                                    errori.push(e.0);
-                                }
-                            }
                         }
                         Err(e) => {
-                            // Il messaggio non va perso: torna nella casella, con i suoi allegati.
                             self.testo_chat = inviato;
                             self.allegati_chat = allegati;
                             errori.push(e);

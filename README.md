@@ -58,6 +58,8 @@ Change one page and only that page is rebuilt.
 | **Isolation** | An agent cannot touch another page's files. Failed work is rolled back. |
 | **Chat per page** | Talk to the agent responsible for a page about its text, its build and its code. |
 | **Coordinator chat** | Ask about the project as a whole; detailed questions are forwarded to the responsible page. |
+| **Remove everywhere** | Tell the coordinator to remove something from everything: it rewrites or deletes every page that mentions it, and the next build cleans the code of all modules first. |
+| **Plain-text export** | Save everything written in words (documents, pages, relations, tuned values) as one Markdown file, ready to hand to another LLM. |
 | **Documents** | Vision, art style and notes are pages that inform the agents but never become code. |
 | **Model per job** | Choose model and effort separately for chat, summaries, coordinator, code and checks. |
 

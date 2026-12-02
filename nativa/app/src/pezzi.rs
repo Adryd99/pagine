@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Response, RichText, Stroke, Ui};
 use pagine_motore::blocco::Stato;
+use pagine_motore::roadmap::StatoTraguardo;
 
 use crate::lingua::t;
 use crate::stato::Selezione;
@@ -25,6 +26,8 @@ pub enum Azione {
     /// Passa dall'italiano all'inglese e viceversa.
     CambiaLingua,
     ChiudiProgetto,
+    /// Salva in un solo file tutto ciò che è scritto a parole, senza codice.
+    Esporta,
     /// Scrive nella pagina le risposte alle domande dell'agente e rifà il riepilogo.
     RispondiPagina(String),
     InterrompiBuild,
@@ -36,6 +39,26 @@ pub enum Azione {
     ApriImpostazioni,
     SalvaImpostazioni,
     ChiudiImpostazioni,
+    /// Init: salva il GDD e genera la Roadmap.
+    InitGdd(String),
+    /// Carica un file GDD dal disco nella casella di Init.
+    ImportaFileGdd,
+    /// Avvia la chat guidata per progettare il GDD insieme all'AI.
+    ProgettaGddInChat,
+    /// Rigenera/aggiorna la Roadmap dal GDD attuale.
+    RigeneraRoadmap,
+    /// Cambia lo stato di un traguardo nella Roadmap (es. Completato, Rimandato, DaFare).
+    StatoTraguardo { id: String, stato: StatoTraguardo },
+    /// Aggancia un traguardo della Roadmap alla Chat per lavorarci subito.
+    LavoraSuTraguardo { id: String, titolo: String },
+    /// Toglie il traguardo agganciato dalla Chat.
+    SganciaTraguardo,
+    /// Applica al codice SOLO il diff manuale delle pagine (Flusso 2).
+    BuildDiff,
+    /// Analizza il codice esistente (e l'eventuale GDD) ed estrae struttura, pagine umane e stato roadmap.
+    AnalizzaCodice,
+    /// Salva lo snapshot attuale senza toccare il codice (es. dopo correzioni di battitura).
+    AllineaSnapshot,
 }
 
 /// Una scheda: fondo, bordo e angoli arrotondati.

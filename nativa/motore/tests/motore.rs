@@ -1020,6 +1020,9 @@ fn chi_parla_con_una_pagina_riceve_stato_codice_e_guida() {
         fn coordina(&mut self, _: &pagine_motore::agenti::RichiestaCoordina) -> pagine_motore::Esito<String> {
             unreachable!()
         }
+        fn pulisci(&mut self, _: &pagine_motore::agenti::RichiestaPulizia) -> pagine_motore::Esito<()> {
+            unreachable!()
+        }
         fn scrivi(&mut self, _: &pagine_motore::agenti::RichiestaLavoro) -> pagine_motore::Esito<()> {
             unreachable!()
         }
@@ -1029,6 +1032,18 @@ fn chi_parla_con_una_pagina_riceve_stato_codice_e_guida() {
         fn archivia(&mut self, r: &RichiestaArchivia) -> pagine_motore::Esito<pagine_motore::agenti::RispostaArchivia> {
             *self.0 = pagine_motore::prompt::archivia(r);
             Ok(Default::default())
+        }
+        fn genera_roadmap(&mut self, _: &pagine_motore::agenti::RichiestaRoadmap) -> pagine_motore::Esito<pagine_motore::agenti::RispostaRoadmap> {
+            unreachable!()
+        }
+        fn lavora_su_codice(&mut self, _: &pagine_motore::agenti::RichiestaCodice) -> pagine_motore::Esito<pagine_motore::agenti::RispostaCodice> {
+            unreachable!()
+        }
+        fn sincronizza_spec(&mut self, _: &pagine_motore::agenti::RichiestaSync) -> pagine_motore::Esito<pagine_motore::agenti::RispostaSync> {
+            unreachable!()
+        }
+        fn analizza_codice(&mut self, _: &pagine_motore::agenti::RichiestaAnalisiCodice) -> pagine_motore::Esito<pagine_motore::agenti::RispostaAnalisiCodice> {
+            unreachable!()
         }
     }
     archivia(dir.path(), "Perché è così?", &mut Spia(&mut visto), Some("armi/pugnale"), &[]).unwrap();
@@ -1040,4 +1055,84 @@ fn chi_parla_con_una_pagina_riceve_stato_codice_e_guida() {
     assert!(visto.contains("Sei il coordinatore"));
     assert!(visto.contains("- effetti/veleno: costruita"));
     assert_eq!(progetto.pagine.len(), 3);
+}
+
+// ---------------------------------------------------------------- togliere qualcosa da tutto il progetto
+
+#[test]
+fn togliere_una_cosa_riscrive_le_pagine_elimina_quelle_inutili_e_si_puo_annullare() {
+    let dir = nuovo_progetto(&PAGINE_BASE);
+    let mut agente = FintoAgente::nuovo();
+    let pugnale = "pagine/armi/pugnale.md";
+    scrivi(dir.path(), pugnale, "Il pugnale è rapido.\nIl terzo colpo avvelena.");
+    // Il coordinatore toglie il veleno da tutto: riscrive il pugnale, elimina la pagina e la relazione.
+    let messaggio = "=armi/pugnale: Il pugnale è rapido.\n-effetti/veleno\n-relazioni/armi-effetti";
+    let voce = archivia(dir.path(), messaggio, &mut agente, None, &[]).unwrap();
+    let azioni: Vec<&str> = voce.modifiche.iter().map(|m| m.azione.as_str()).collect();
+    assert_eq!(azioni, ["riscritta", "eliminata", "eliminata"]);
+    // La pagina riscritta non porta più traccia di ciò che è stato tolto, e si vede cosa è sparito.
+    assert_eq!(fs::read_to_string(dir.path().join(pugnale)).unwrap().trim(), "Il pugnale è rapido.");
+    assert_eq!(voce.modifiche[0].aggiunta, "− Il terzo colpo avvelena.");
+    assert!(!dir.path().join("pagine/effetti/veleno.md").exists());
+    assert!(!dir.path().join("pagine/relazioni/armi-effetti.md").exists());
+    // Resta da ripulire il codice: se ne ricorda la prossima build.
+    let ritocchi = pagine_motore::chat::leggi_ritocchi(dir.path()).unwrap();
+    assert_eq!(ritocchi.len(), 1);
+    assert_eq!(ritocchi[0].pagine, ["armi/pugnale", "effetti/veleno", "relazioni/armi-effetti"]);
+
+    // Annullare rimette tutto com'era, pagine eliminate comprese, e non c'è più nulla da ripulire.
+    annulla(dir.path(), &voce.id).unwrap();
+    assert!(fs::read_to_string(dir.path().join(pugnale)).unwrap().contains("Il terzo colpo avvelena."));
+    assert!(dir.path().join("pagine/effetti/veleno.md").exists());
+    assert!(dir.path().join("pagine/relazioni/armi-effetti.md").exists());
+    assert!(pagine_motore::chat::leggi_ritocchi(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn dopo_un_ritocco_la_build_ripulisce_il_codice_di_tutto_il_progetto_una_volta_sola() {
+    let dir = nuovo_progetto(&PAGINE_BASE);
+    costruisci(dir.path(), true);
+    let mut agente = FintoAgente::nuovo();
+    archivia(dir.path(), "-effetti/veleno\n-relazioni/armi-effetti", &mut agente, None, &[]).unwrap();
+
+    let chiamate = Arc::new(Mutex::new(Chiamate::default()));
+    let mut agente = FintoAgente { chiamate: chiamate.clone(), ..Default::default() };
+    let mut eventi = Vec::new();
+    let resoconto = build(dir.path(), &mut agente, true, &mut |e| eventi.push(e)).unwrap();
+    // La pagina eliminata porta via il suo codice, e la pulizia viene prima di ogni pagina.
+    assert_eq!(resoconto.rimosse, ["effetti/veleno"]);
+    assert!(!dir.path().join("build/effetti_veleno.txt").exists());
+    let dove = |cercato: &dyn Fn(&Evento) -> bool| eventi.iter().position(|e| cercato(e)).unwrap();
+    assert!(dove(&|e| *e == Evento::Pulizia) < dove(&|e| matches!(e, Evento::Piano { .. })));
+    assert_eq!(chiamate.lock().unwrap().pulisci.len(), 1);
+    // Il dominio delle armi era legato alla relazione tolta: viene ricostruito.
+    assert_eq!(costruite(&resoconto), ["armi/pugnale"]);
+    // Alla build successiva non c'è più nulla da ripulire.
+    build(dir.path(), &mut agente, true, &mut |_| {}).unwrap();
+    assert_eq!(chiamate.lock().unwrap().pulisci.len(), 1);
+}
+
+// ---------------------------------------------------------------- esportare
+
+#[test]
+fn il_progetto_si_esporta_in_un_solo_testo_senza_codice() {
+    let dir = nuovo_progetto(&PAGINE_BASE);
+    costruisci(dir.path(), true);
+    let testo = pagine_motore::esporta::esporta(dir.path(), false).unwrap();
+    // Ci sono le pagine, raggruppate per dominio, e le relazioni.
+    assert!(testo.contains("## Dominio: armi"));
+    assert!(testo.contains("### armi/pugnale"));
+    assert!(testo.contains("### effetti/veleno"));
+    assert!(testo.contains("## Relazioni tra i domini"));
+    assert!(testo.contains("### armi ↔ effetti"));
+    // Il testo di ogni pagina c'è per intero.
+    let progetto = carica_progetto(dir.path()).unwrap();
+    for pagina in &progetto.pagine {
+        assert!(testo.contains(pagina.testo.trim()), "manca il testo di {}", pagina.id);
+    }
+    // Non c'è nulla della build.
+    assert!(!testo.contains("build") && !testo.contains(".txt"));
+    // In inglese cambiano solo i titoli.
+    let inglese = pagine_motore::esporta::esporta(dir.path(), true).unwrap();
+    assert!(inglese.contains("## Domain: armi") && inglese.contains("### armi/pugnale"));
 }

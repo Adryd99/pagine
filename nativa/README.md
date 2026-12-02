@@ -20,7 +20,7 @@ Alla prima apertura compare la schermata di benvenuto, con «Nuovo progetto» e 
 
 | Zona | Cosa fa |
 | --- | --- |
-| Striscia a sinistra | Progetto, Mappa, Valori, Build. In fondo: impostazioni dell'agente, chiudi il progetto, lingua (italiano o inglese), tema chiaro o scuro |
+| Striscia a sinistra | Progetto, Mappa, Valori, Build. In fondo: esporta il progetto, impostazioni dell'agente, chiudi il progetto, lingua (italiano o inglese), tema chiaro o scuro |
 | Build | La struttura del codice prodotto: i file, la pagina che ha generato ognuno, e il contenuto in sola lettura |
 | Albero | Domini, pagine e relazioni, con un'icona per tipo e un puntino per lo stato |
 | Barra in alto | Avvia la build. Mentre gira mostra una barra di avanzamento, la pagina e il passo in corso, e i tempi. Alla fine dice com'è andata, pagina per pagina |
@@ -87,10 +87,24 @@ Nella chat parli con chi conosce le cose. Chi risponde può leggere il codice, m
 - **Chat di una pagina.** Con una pagina aperta parli con il responsabile di quella pagina. Puoi chiedergli del testo, della build (a che punto è, perché non riesce) e del codice, oppure ragionare con lui. Se decidi qualcosa, lo scrive nella pagina.
 - **Chat del coordinatore.** Senza pagine aperte parli con il coordinatore, che vede tutto il progetto. Risponde alle domande sull'insieme e gira quelle sui dettagli alla pagina responsabile, fino a tre pagine per messaggio. Le risposte delle pagine compaiono sotto la sua, con il nome della pagina.
 - **Scrivere.** Una domanda non cambia nulla. Solo ciò che dichiari o decidi finisce nelle pagine.
+- **Togliere.** Se dici al coordinatore di togliere qualcosa da tutto, lui cerca in ogni pagina, documento e relazione: riscrive le pagine che ne parlano ed elimina quelle che parlano solo di quello. Sotto la risposta vedi, pagina per pagina, le righe sparite (−) e quelle nuove (+).
 - **Memoria.** L'agente vede gli ultimi otto scambi della conversazione in cui stai scrivendo.
 - **Domande.** Se l'agente chiede un chiarimento, sotto la domanda c'è una casella per rispondere.
 - **Allegati.** Il pulsante «Allega» sceglie uno o più file; si possono anche trascinare sulla finestra. Vengono copiati nella cartella `allegati` del progetto, e l'agente li apre prima di rispondere.
 - **Annulla.** Ogni risposta ha un pulsante per annullare ciò che ha scritto.
+
+## Togliere qualcosa da tutto il progetto
+
+Togliere una meccanica dalle pagine non basta: il codice già costruito la usa ancora, anche in altri moduli.
+
+- Quando la chat riscrive o elimina una pagina, il motore se lo segna.
+- Alla build successiva, prima di ogni pagina, il coordinatore fa pulizia: toglie dal codice di tutti i moduli ciò che non c'è più. È l'unico momento in cui un agente può modificare tutti i moduli insieme.
+- Poi le pagine cambiate vengono ricostruite come sempre.
+- Se annulli il messaggio della chat prima della build, la pulizia non parte.
+
+## Esportare il progetto
+
+Il pulsante con la freccia in su, nella striscia a sinistra, salva in un solo file Markdown tutto ciò che hai scritto a parole: documenti, pagine per dominio, relazioni e valori regolati. Non contiene codice né stato della build. Si può dare a un altro modello come guida.
 
 ## Modello e impegno
 

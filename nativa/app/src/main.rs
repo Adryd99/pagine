@@ -18,6 +18,7 @@ mod lingua;
 mod mappa;
 mod pagina;
 mod pezzi;
+mod roadmap;
 mod stato;
 mod tema;
 
@@ -25,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, CornerRadius, Margin, RichText, Stroke};
+use pagine_motore::agenti::agy_disponibile;
+use pagine_motore::flusso::{prepara_importazione, rileva_progetto_esistente, OpzioniImportazione, RilevamentoCodice};
 use pagine_motore::profili::nome_gioco_valido;
 use pagine_motore::progetto::{crea_progetto, slug, Config, ConfigAgente, ConfigFerro};
 use serde::{Deserialize, Serialize};
@@ -59,6 +62,18 @@ struct Nuovo {
     cartella: PathBuf,
 }
 
+/// Un progetto di gioco già esistente che si sta importando in Pagine (con eventuale GDD).
+struct Importazione {
+    dir_codice: PathBuf,
+    dir_progetto: PathBuf,
+    stessa_cartella: bool,
+    rilevamento: RilevamentoCodice,
+    ferro_radice: Option<PathBuf>,
+    tipo_agente: String,
+    gdd_file: Option<String>,
+    gdd_testo: String,
+}
+
 struct Opzioni {
     progetto: Option<PathBuf>,
     agente: Option<String>,
@@ -82,7 +97,10 @@ struct App {
     tema: Tema,
     sessione: Option<Sessione>,
     nuovo: Option<Nuovo>,
+    importazione: Option<Importazione>,
     errore: Option<(String, Instant)>,
+    /// L'avviso in basso è una buona notizia, non un errore.
+    buona: bool,
     agente_forzato: Option<String>,
     #[cfg(feature = "istantanea")]
     istantanea: Option<istantanea::Istantanea>,
@@ -105,7 +123,9 @@ impl App {
             tema,
             sessione: None,
             nuovo: None,
+            importazione: None,
             errore: None,
+            buona: false,
             agente_forzato: opzioni.agente,
             #[cfg(feature = "istantanea")]
             istantanea: istantanea::Istantanea::da_ambiente(),
@@ -147,6 +167,36 @@ impl App {
 
     fn mostra_errore(&mut self, messaggio: impl Into<String>) {
         self.errore = Some((messaggio.into(), Instant::now()));
+        self.buona = false;
+    }
+
+    fn mostra_notizia(&mut self, messaggio: impl Into<String>) {
+        self.errore = Some((messaggio.into(), Instant::now()));
+        self.buona = true;
+    }
+
+    /// Salva in un file scelto dalla persona tutto ciò che è scritto a parole.
+    fn esporta(&mut self) {
+        let Some(s) = self.sessione.as_ref() else { return };
+        let testo = match pagine_motore::esporta::esporta(&s.radice, inglese()) {
+            Ok(testo) => testo,
+            Err(e) => return self.mostra_errore(e.0),
+        };
+        let nome = s.radice.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "progetto".to_string());
+        let scelto = rfd::FileDialog::new()
+            .set_title(t("Esporta il progetto"))
+            .set_file_name(format!("{nome}.md"))
+            .add_filter("Markdown", &["md"])
+            .save_file();
+        let Some(file) = scelto else { return };
+        match std::fs::write(&file, testo) {
+            Ok(()) => self.mostra_notizia(if inglese() {
+                format!("Project exported to {}", file.display())
+            } else {
+                format!("Progetto esportato in {}", file.display())
+            }),
+            Err(e) => self.mostra_errore(e.to_string()),
+        }
     }
 
     fn apri(&mut self, cartella: &Path, ctx: &egui::Context) {
@@ -199,6 +249,69 @@ impl App {
         }
     }
 
+    fn scegli_cartella_importazione(&mut self) {
+        let scelta = rfd::FileDialog::new().set_title(t("Scegli la cartella del codice esistente")).pick_folder();
+        let Some(cartella) = scelta else { return };
+        match rileva_progetto_esistente(&cartella) {
+            Ok(rilevamento) => {
+                let ferro_radice = rilevamento.ferro_radice.as_ref().map(PathBuf::from);
+                let tipo_agente = if agy_disponibile() { "agy".to_string() } else { "claude".to_string() };
+                self.importazione = Some(Importazione {
+                    dir_progetto: cartella.clone(),
+                    dir_codice: cartella,
+                    stessa_cartella: true,
+                    rilevamento,
+                    ferro_radice,
+                    tipo_agente,
+                    gdd_file: None,
+                    gdd_testo: String::new(),
+                });
+            }
+            Err(e) => self.mostra_errore(e.0),
+        }
+    }
+
+    fn avvia_importazione(&mut self, imp: Importazione, ctx: &egui::Context) {
+        let mut motore = imp.rilevamento.motore.clone();
+        let ferro = match (&imp.ferro_radice, &imp.rilevamento.ferro_gioco) {
+            (Some(radice), Some(gioco)) => Some(ConfigFerro {
+                radice: radice.to_string_lossy().replace('\\', "/"),
+                gioco: gioco.clone(),
+            }),
+            (Some(radice), None) => {
+                let mut gioco = slug(&imp.rilevamento.nome);
+                if !nome_gioco_valido(&gioco) {
+                    gioco = format!("gioco_{gioco}").trim_end_matches('_').to_string();
+                }
+                if motore == "codice" {
+                    motore = "ferro".to_string();
+                }
+                Some(ConfigFerro { radice: radice.to_string_lossy().replace('\\', "/"), gioco })
+            }
+            _ => None,
+        };
+        let dir_progetto = if imp.stessa_cartella { imp.dir_codice.clone() } else { imp.dir_progetto };
+        let gdd = (!imp.gdd_testo.trim().is_empty()).then_some(imp.gdd_testo);
+
+        match prepara_importazione(&OpzioniImportazione {
+            dir_codice: imp.dir_codice,
+            dir_progetto,
+            motore,
+            ferro,
+            tipo_agente: imp.tipo_agente,
+            gdd,
+        }) {
+            Ok(radice) => {
+                self.importazione = None;
+                self.apri(&radice, ctx);
+                if let Some(sessione) = self.sessione.as_mut() {
+                    sessione.avvia(Lavoro::AnalizzaCodice, ctx);
+                }
+            }
+            Err(e) => self.mostra_errore(e.0),
+        }
+    }
+
     /// Crea il progetto con il motore scelto e lo apre.
     fn crea(&mut self, cartella: &Path, motore: &str, ctx: &egui::Context) {
         let mut config = Config { motore: Some(motore.to_string()), ..Default::default() };
@@ -247,6 +360,10 @@ impl App {
         }
         if let Azione::ChiudiProgetto = azione {
             self.chiudi(ctx);
+            return;
+        }
+        if let Azione::Esporta = azione {
+            self.esporta();
             return;
         }
         let Some(s) = self.sessione.as_mut() else { return };
@@ -310,7 +427,65 @@ impl App {
                 s.impostazioni = None;
                 Ok(())
             }
-            Azione::CambiaTema | Azione::CambiaLingua | Azione::ChiudiProgetto => Ok(()),
+            Azione::InitGdd(testo) => {
+                s.avvia(Lavoro::InitGdd(testo), ctx);
+                Ok(())
+            }
+            Azione::ImportaFileGdd => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title(t("Importa file GDD (.md / .txt)…"))
+                    .add_filter("Document Design", &["md", "txt"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&file) {
+                        Ok(testo) => {
+                            s.bozza_gdd = testo;
+                            Ok(())
+                        }
+                        Err(e) => Err(pagine_motore::Errore(e.to_string())),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            Azione::ProgettaGddInChat => {
+                let prompt = pagine_motore::flusso::prompt_gdd_guidato(&s.quadro.progetto.nome());
+                s.avvia(Lavoro::Chat { testo: prompt, allegati: Vec::new() }, ctx);
+                Ok(())
+            }
+            Azione::RigeneraRoadmap => {
+                s.avvia(Lavoro::RigeneraRoadmap, ctx);
+                Ok(())
+            }
+            Azione::StatoTraguardo { id, stato } => s.imposta_stato_traguardo(&id, stato),
+            Azione::LavoraSuTraguardo { id, titolo } => {
+                s.traguardo_attivo = Some((id, titolo.clone()));
+                if s.testo_chat.trim().is_empty() {
+                    s.testo_chat = if inglese() {
+                        format!("Implement roadmap goal: {titolo}")
+                    } else {
+                        format!("Implementiamo il traguardo: {titolo}")
+                    };
+                }
+                Ok(())
+            }
+            Azione::SganciaTraguardo => {
+                s.traguardo_attivo = None;
+                Ok(())
+            }
+            Azione::BuildDiff => {
+                s.avvia(Lavoro::BuildDiff, ctx);
+                Ok(())
+            }
+            Azione::AnalizzaCodice => {
+                if !s.bozza_gdd.trim().is_empty() && s.quadro.gdd.as_deref() != Some(s.bozza_gdd.trim()) {
+                    let _ = pagine_motore::roadmap::salva_gdd(&s.radice, &s.bozza_gdd);
+                }
+                s.avvia(Lavoro::AnalizzaCodice, ctx);
+                Ok(())
+            }
+            Azione::AllineaSnapshot => s.allinea_snapshot(),
+            Azione::CambiaTema | Azione::CambiaLingua | Azione::ChiudiProgetto | Azione::Esporta => Ok(()),
         };
         if let Err(e) = esito {
             self.mostra_errore(e.0);
@@ -331,9 +506,12 @@ impl App {
                     ui.label(RichText::new("Pagine").size(34.0).strong());
                     ui.label(RichText::new(t("Descrivi il software a parole. Gli agenti lo trasformano in codice.")).color(tema.tenue).size(15.0));
                     ui.add_space(22.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if pulsante_pieno(ui, &tema, t("Nuovo progetto"), true).clicked() {
                             self.scegli_cartella_nuova(&ctx);
+                        }
+                        if pulsante(ui, t("Importa progetto esistente…"), true).clicked() {
+                            self.scegli_cartella_importazione();
                         }
                         if pulsante(ui, t("Apri un progetto…"), true).clicked() {
                             self.scegli_e_apri(&ctx);
@@ -416,6 +594,185 @@ impl App {
                 self.nuovo = None;
             }
         }
+
+        // Procedura guidata per importare un progetto di gioco già esistente (+ GDD opzionale).
+        if self.importazione.is_some() {
+            let mut conferma = false;
+            let mut annulla = false;
+            let mut errore_locale: Option<String> = None;
+
+            if let Some(imp) = self.importazione.as_mut() {
+                egui::Window::new(t("Importa progetto esistente"))
+                    .id(egui::Id::unique("Importa progetto esistente"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(&ctx, |ui| {
+                        ui.set_width(540.0);
+                        tenue(
+                            ui,
+                            &tema,
+                            t("Collega un gioco già in sviluppo: l'AI leggerà il codice (in sola lettura) per estrarre le pagine in linguaggio umano e lo stato della roadmap."),
+                        );
+                        ui.add_space(8.0);
+
+                        // 1. Cartella codice e rilevamento automatico
+                        riquadro(ui, tema.incavo, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t("Cartella del codice:")).strong());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(imp.dir_codice.display().to_string()).color(tema.tenue).size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                pezzi::chip(ui, &imp.rilevamento.linguaggio, tema.accento);
+                                tenue(
+                                    ui,
+                                    &tema,
+                                    if inglese() {
+                                        format!("{} source files found", imp.rilevamento.file_trovati)
+                                    } else {
+                                        format!("{} file sorgenti trovati", imp.rilevamento.file_trovati)
+                                    },
+                                );
+                            });
+                            if let Some(fr) = &imp.ferro_radice {
+                                tenue(
+                                    ui,
+                                    &tema,
+                                    if inglese() {
+                                        format!("Ferro engine: {}", fr.display())
+                                    } else {
+                                        format!("Engine Ferro: {}", fr.display())
+                                    },
+                                );
+                            } else if imp.rilevamento.linguaggio.contains("Rust") {
+                                ui.add_space(4.0);
+                                if pulsante(ui, t("Collega cartella di Ferro (opzionale)…"), true).clicked() {
+                                    if let Some(radice_ferro) = rfd::FileDialog::new().set_title(t("Dove si trova Ferro?")).pick_folder() {
+                                        if radice_ferro.join("crates").join("ferro_app").exists() {
+                                            imp.ferro_radice = Some(radice_ferro);
+                                        } else {
+                                            errore_locale = Some(if inglese() {
+                                                format!("No crates/ferro_app found in {}", radice_ferro.display())
+                                            } else {
+                                                format!("Non trovo crates/ferro_app in {}", radice_ferro.display())
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        // 2. Scelta agente
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(t("Agente")).strong());
+                            ui.add_space(6.0);
+                            let etichetta_agente = match imp.tipo_agente.as_str() {
+                                "agy" => "Antigravity (agy)",
+                                "claude" => "Claude Code",
+                                _ => t("Finto"),
+                            };
+                            egui::ComboBox::from_id_salt("import-tipo-agente")
+                                .width(200.0)
+                                .selected_text(etichetta_agente)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut imp.tipo_agente, "agy".to_string(), "Antigravity (agy)");
+                                    ui.selectable_value(&mut imp.tipo_agente, "claude".to_string(), "Claude Code");
+                                    ui.selectable_value(&mut imp.tipo_agente, "finto".to_string(), t("Finto"));
+                                });
+                        });
+
+                        ui.add_space(8.0);
+
+                        // 3. Document Design (GDD) opzionale
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(t("Document Design (GDD) — opzionale")).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pulsante(ui, t("Scegli file GDD (.md / .txt)…"), true).clicked() {
+                                    if let Some(file) = rfd::FileDialog::new()
+                                        .set_title(t("Importa file GDD (.md / .txt)…"))
+                                        .add_filter("Document Design", &["md", "txt"])
+                                        .pick_file()
+                                    {
+                                        match std::fs::read_to_string(&file) {
+                                            Ok(testo) => {
+                                                imp.gdd_testo = testo;
+                                                imp.gdd_file = file
+                                                    .file_name()
+                                                    .map(|n| n.to_string_lossy().into_owned());
+                                            }
+                                            Err(e) => errore_locale = Some(e.to_string()),
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                        if let Some(nome) = &imp.gdd_file {
+                            tenue(
+                                ui,
+                                &tema,
+                                if inglese() {
+                                    format!("Loaded GDD: {nome}")
+                                } else {
+                                    format!("GDD caricato: {nome}")
+                                },
+                            );
+                        }
+                        ui.add(
+                            egui::TextEdit::multiline(&mut imp.gdd_testo)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(5)
+                                .hint_text(t("Incolla qui il GDD oppure caricalo da file: servirà a calcolare subito cosa è già completato nel codice e cosa manca.")),
+                        );
+
+                        ui.add_space(8.0);
+
+                        // 4. Dove salvare i file di Pagine
+                        ui.checkbox(&mut imp.stessa_cartella, t("Salva le pagine nella stessa cartella del gioco"));
+                        if !imp.stessa_cartella {
+                            ui.horizontal(|ui| {
+                                if pulsante(ui, t("Scegli cartella Pagine…"), true).clicked() {
+                                    if let Some(c) = rfd::FileDialog::new()
+                                        .set_title(t("Scegli o crea la cartella del nuovo progetto"))
+                                        .pick_folder()
+                                    {
+                                        imp.dir_progetto = c;
+                                    }
+                                }
+                                tenue(ui, &tema, imp.dir_progetto.display().to_string());
+                            });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let pronto = imp.rilevamento.file_trovati > 0;
+                            if pulsante_pieno(ui, &tema, t("Importa ed estrai dal codice →"), pronto).clicked() {
+                                conferma = true;
+                            }
+                            if pulsante(ui, t("Annulla"), true).clicked() {
+                                annulla = true;
+                            }
+                        });
+                    });
+            }
+
+            if let Some(err) = errore_locale {
+                self.mostra_errore(err);
+            }
+            if conferma {
+                if let Some(imp) = self.importazione.take() {
+                    self.avvia_importazione(imp, &ctx);
+                }
+            } else if annulla {
+                self.importazione = None;
+            }
+        }
     }
 
     fn lavoro(&mut self, ui: &mut egui::Ui) {
@@ -426,6 +783,7 @@ impl App {
 
         for errore in sessione.ricevi() {
             self.errore = Some((errore, Instant::now()));
+            self.buona = false;
         }
         // I file trascinati sulla finestra diventano allegati del prossimo messaggio.
         for caduto in ctx.input(|i| i.raw.dropped_files.clone()) {
@@ -470,6 +828,7 @@ impl App {
             .show(ui, |ui| barra::barra(ui, &tema, sessione, &mut azioni));
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(tema.carta)).show(ui, |ui| match sessione.selezione {
+            Selezione::Roadmap => roadmap::vista(ui, &tema, sessione, &mut azioni),
             Selezione::Mappa => mappa::mappa(ui, &tema, sessione, &mut azioni),
             Selezione::Valori => mappa::valori(ui, &tema, sessione, &mut azioni),
             Selezione::Build => codice::vista(ui, &tema, sessione, &mut azioni),
@@ -513,18 +872,19 @@ impl App {
             return;
         }
         let tema = self.tema;
+        let (colore, fondo) = if self.buona { (tema.bene, tema.pannello) } else { (tema.errore, tema.fondo_errore) };
         let mut chiudi = false;
         egui::Area::new(egui::Id::unique("errore")).anchor(Align2::CENTER_BOTTOM, [0.0, -22.0]).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::new()
-                .fill(tema.fondo_errore)
-                .stroke(Stroke::new(1.0, tema.errore))
+                .fill(fondo)
+                .stroke(Stroke::new(1.0, colore))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_max_width(560.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&messaggio).color(tema.errore)).wrap());
-                        if ui.add(egui::Button::new(RichText::new(t("Chiudi")).color(tema.errore).strong()).frame(false)).clicked() {
+                        ui.add(egui::Label::new(RichText::new(&messaggio).color(colore)).wrap());
+                        if ui.add(egui::Button::new(RichText::new(t("Chiudi")).color(colore).strong()).frame(false)).clicked() {
                             chiudi = true;
                         }
                     });

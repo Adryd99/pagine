@@ -73,9 +73,64 @@ pub fn profilo_di(config: &Config) -> Esito<Box<dyn Profilo>> {
         "node" => Ok(Box::new(Node)),
         "ferro" => Ok(Box::new(Ferro)),
         "prova" => Ok(Box::new(Prova)),
+        "codice" => Ok(Box::new(CodiceEsistente)),
         altro => Err(Errore(format!(
-            "Motore sconosciuto: \"{altro}\". Quelli disponibili sono: ferro, node, prova."
+            "Motore sconosciuto: \"{altro}\". Quelli disponibili sono: ferro, node, prova, codice."
         ))),
+    }
+}
+
+/// Profilo per un progetto di gioco già esistente in qualsiasi linguaggio/engine (Rust, Godot, Unity, TS, C++, ecc.).
+pub struct CodiceEsistente;
+
+impl Profilo for CodiceEsistente {
+    fn nome(&self) -> &'static str {
+        "Codice esistente"
+    }
+
+    fn regole_scrittura(&self, _: &str, _: &Config) -> Esito<Vec<String>> {
+        Ok(vec![
+            "Rispetta il linguaggio, la struttura delle cartelle, le convenzioni e il sistema di build già presenti nel progetto.".into(),
+            "Prima di modificare, leggi i file esistenti correlati per integrarti in modo pulito e coerente.".into(),
+            "Per i valori regolabili dall'IDE (`valori.json` nella radice del progetto, formato `{ \"dominio/pagina\": { \"chiave\": { \"etichetta\", \"valore\", \"min\", \"max\", \"da\" } } }`): quando la persona chiede un parametro configurabile dall'IDE, collegalo nel codice leggendo quel valore da `valori.json` (con fallback sicuro al valore di default se il file o la chiave mancano) e dichiaralo nella risposta JSON sotto `valori`.".into(),
+            "Non sovrascrivere o eliminare file non correlati alla richiesta e verifica che il progetto compili/funzioni dopo le modifiche.".into(),
+        ])
+    }
+
+    fn regole_controllo(&self, _: &str, _: &Config) -> Esito<Vec<String>> {
+        Ok(vec!["Scrivi test coerenti con il framework di test già usato dal progetto.".into()])
+    }
+
+    fn file_controllo(&self, modulo: &str) -> String {
+        format!("tests/{modulo}.test")
+    }
+
+    fn controllo(&self, _: &str, _: &Config) -> Esito<Controllo> {
+        Ok(Controllo::Nessuno)
+    }
+
+    fn supporto(&self, _: &Valori, _: &[Modulo], _: &Config) -> Esito<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
+    fn permessi_agente(&self, config: &Config) -> Esito<PermessiAgente> {
+        let mut permessi = PermessiAgente {
+            cartelle_extra: Vec::new(),
+            comandi: vec![
+                "Bash(cargo check:*)".to_string(),
+                "Bash(cargo test:*)".to_string(),
+                "Bash(cargo build:*)".to_string(),
+                "Bash(node --test:*)".to_string(),
+                "Bash(npm test:*)".to_string(),
+                "Bash(npm run:*)".to_string(),
+            ],
+        };
+        if let Some(f) = &config.ferro {
+            if !f.radice.trim().is_empty() {
+                permessi.cartelle_extra.push(PathBuf::from(&f.radice));
+            }
+        }
+        Ok(permessi)
     }
 }
 

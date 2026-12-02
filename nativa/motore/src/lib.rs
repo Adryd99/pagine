@@ -8,10 +8,14 @@ pub mod agenti;
 pub mod blocco;
 pub mod build;
 pub mod chat;
+pub mod esporta;
+pub mod flusso;
 pub mod guida;
 pub mod profili;
 pub mod progetto;
 pub mod prompt;
+pub mod roadmap;
+pub mod snapshot;
 
 use std::fmt;
 

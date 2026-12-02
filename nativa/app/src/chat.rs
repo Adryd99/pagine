@@ -1,23 +1,20 @@
-//! La chat: si parla con chi conosce le cose. Con una pagina aperta risponde il responsabile
-//! di quella pagina (testo, build, codice). Senza pagine aperte risponde il coordinatore,
-//! che vede tutto il progetto e gira le domande alla pagina responsabile.
-//! La scheda parte in alto e cresce verso il basso con i messaggi.
-
-use std::collections::BTreeMap;
+//! La chat unificata Chat-First: parli normalmente con l'AI del gioco.
+//! L'agente lavora direttamente sul codice (con piena visione) e il passo di Sync
+//! aggiorna automaticamente le Pagine umane e l'avanzamento della Roadmap.
 
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Ui};
-use pagine_motore::chat::{storia_di, VoceChat};
+use pagine_motore::chat::VoceChat;
 
-use crate::lingua::{inglese, scegli, t, t_dinamico};
-use crate::pezzi::{chip, pulsante, pulsante_nudo, riquadro, tenue, Azione};
-use crate::stato::{chiave_risposta_chat, Lavoro, Selezione, Sessione};
+use crate::lingua::{inglese, t, t_dinamico};
+use crate::pezzi::{chip, pulsante, pulsante_pieno, riquadro, tenue, Azione};
+use crate::stato::{Lavoro, Selezione, Sessione};
 use crate::tema::Tema;
 
 fn nome_file(percorso: &str) -> &str {
     percorso.rsplit(['/', '\\']).next().unwrap_or(percorso)
 }
 
-fn fumetto(ui: &mut Ui, tema: &Tema, testo: &str, allegati: &[String]) {
+fn fumetto(ui: &mut Ui, tema: &Tema, testo: &str, allegati: &[String], traguardo: Option<&str>) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         egui::Frame::new()
             .fill(tema.accento)
@@ -25,13 +22,18 @@ fn fumetto(ui: &mut Ui, tema: &Tema, testo: &str, allegati: &[String]) {
             .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width() - 24.0);
-                // Dentro il fumetto si torna a scrivere dall'alto in basso: testo, poi allegati.
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    if let Some(tr) = traguardo {
+                        ui.label(RichText::new(format!("🎯 {tr}")).color(tema.su_accento).size(11.0).strong());
+                    }
                     ui.add(egui::Label::new(RichText::new(testo).color(tema.su_accento)).wrap());
                     for allegato in allegati {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("{}: {}", t("Allegato"), nome_file(allegato))).color(tema.su_accento).size(11.5).italics(),
+                                RichText::new(format!("{}: {}", t("Allegato"), nome_file(allegato)))
+                                    .color(tema.su_accento)
+                                    .size(11.5)
+                                    .italics(),
                             )
                             .wrap(),
                         );
@@ -41,13 +43,7 @@ fn fumetto(ui: &mut Ui, tema: &Tema, testo: &str, allegati: &[String]) {
     });
 }
 
-/// Dove si risponde alle domande di un messaggio: solo sull'ultimo, e solo a lavori fermi.
-struct Risposte<'a> {
-    testi: &'a mut BTreeMap<String, String>,
-    attive: bool,
-}
-
-fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, risposte: Risposte, azioni: &mut Vec<Azione>) {
+fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, azioni: &mut Vec<Azione>) {
     egui::Frame::new()
         .fill(tema.scheda)
         .stroke(Stroke::new(1.0, tema.bordo))
@@ -60,80 +56,68 @@ fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, risposte: Risposte, azion
             }
             if !voce.risposta.is_empty() {
                 ui.add(egui::Label::new(voce.risposta.as_str()).wrap());
-            }
-            if voce.risposta.is_empty() && voce.modifiche.is_empty() && voce.domande.is_empty() && voce.girate.is_empty() {
+            } else if voce.modifiche.is_empty() && voce.file_codice.is_empty() {
                 tenue(ui, tema, t("Nessuna risposta."));
             }
-            // Le domande che il coordinatore ha girato alle pagine, ognuna con la risposta del responsabile.
-            for girata in &voce.girate {
-                riquadro(ui, tema.incavo, |ui| {
-                    ui.horizontal(|ui| {
-                        chip(ui, t("girata a"), tema.accento);
-                        if ui.link(&girata.pagina).on_hover_text(t("Apri la pagina: lì puoi continuare il discorso con il suo responsabile.")).clicked() {
-                            azioni.push(Azione::Scegli(Selezione::Pagina(girata.pagina.clone())));
+
+            // File di codice toccati
+            if !voce.file_codice.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    chip(ui, t("codice"), tema.tenue);
+                    for f in voce.file_codice.iter().take(4) {
+                        if ui.link(RichText::new(nome_file(f)).monospace().size(11.5)).on_hover_text(f).clicked() {
+                            azioni.push(Azione::ApriFileBuild(f.clone()));
+                            azioni.push(Azione::Scegli(Selezione::Build));
                         }
-                    });
-                    ui.add(egui::Label::new(RichText::new(&girata.domanda).color(tema.tenue).size(12.0).italics()).wrap());
-                    ui.add(egui::Label::new(girata.risposta.as_str()).wrap());
+                    }
+                    if voce.file_codice.len() > 4 {
+                        tenue(ui, tema, format!("+{}", voce.file_codice.len() - 4));
+                    }
                 });
             }
+
+            // Pagine umane sincronizzate
             for modifica in &voce.modifiche {
+                ui.add_space(3.0);
                 riquadro(ui, tema.incavo, |ui| {
+                    let eliminata = modifica.azione == "eliminata";
                     ui.horizontal(|ui| {
-                        let colore = if modifica.azione == "creata" { tema.bene } else { tema.accento };
+                        let colore = match modifica.azione.as_str() {
+                            "creata" => tema.bene,
+                            "eliminata" => tema.errore,
+                            "riscritta" => tema.avviso,
+                            _ => tema.accento,
+                        };
                         chip(ui, &t_dinamico(&modifica.azione), colore);
-                        if voce.annullato {
+                        if voce.annullato || eliminata {
                             tenue(ui, tema, modifica.pagina.clone());
                         } else if ui.link(&modifica.pagina).clicked() {
                             azioni.push(Azione::Scegli(Selezione::Pagina(modifica.pagina.clone())));
                         }
                     });
-                    ui.add(egui::Label::new(RichText::new(&modifica.aggiunta).color(tema.tenue).size(12.5)).wrap());
-                });
-            }
-            if !voce.domande.is_empty() {
-                riquadro(ui, tema.fondo_avviso, |ui| {
-                    ui.label(RichText::new(t("Da chiarire")).color(tema.avviso).strong());
-                    for (i, domanda) in voce.domande.iter().enumerate() {
-                        ui.add(egui::Label::new(RichText::new(domanda).color(tema.avviso)).wrap());
-                        if !risposte.attive {
-                            continue;
-                        }
-                        // Ogni domanda ha la sua casella: la risposta parte già legata a quella domanda.
-                        let chiave = chiave_risposta_chat(&voce.id, i);
-                        let testo = risposte.testi.entry(chiave.clone()).or_default();
-                        let mut manda = false;
-                        ui.horizontal(|ui| {
-                            let campo = ui.add(
-                                egui::TextEdit::singleline(testo).hint_text(t("La tua risposta…")).desired_width(ui.available_width() - 86.0),
-                            );
-                            manda = campo.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            manda |= pulsante(ui, t("Rispondi"), !testo.trim().is_empty()).clicked();
-                        });
-                        if manda && !testo.trim().is_empty() {
-                            let messaggio = if inglese() {
-                                format!("In reply to “{domanda}”: {}", testo.trim())
-                            } else {
-                                format!("In risposta a «{domanda}»: {}", testo.trim())
-                            };
-                            azioni.push(Azione::Chat(messaggio));
-                            risposte.testi.remove(&chiave);
-                        }
+                    let cosa = if eliminata { t("Pagina eliminata.").to_string() } else { modifica.aggiunta.clone() };
+                    if !cosa.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(cosa).color(tema.tenue).size(12.0)).wrap());
                     }
                 });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if voce.annullato {
-                    tenue(ui, tema, t("Annullato"));
-                // Qui «Annulla» toglie le modifiche fatte da un messaggio: in inglese è «Undo».
-                } else if !voce.modifiche.is_empty() && pulsante_nudo(ui, tema, scegli("Annulla", "Undo")).clicked() {
-                    azioni.push(Azione::AnnullaChat(voce.id.clone()));
-                }
-            });
+
+            // Traguardi Roadmap avanzati
+            if !voce.aggiornamenti_roadmap.is_empty() {
+                ui.add_space(4.0);
+                riquadro(ui, tema.incavo, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        chip(ui, "Roadmap", tema.bene);
+                        for agg in &voce.aggiornamenti_roadmap {
+                            ui.label(RichText::new(agg).size(12.0).color(tema.bene));
+                        }
+                    });
+                });
+            }
         });
 }
 
-/// Gli allegati in attesa di partire, ognuno con il suo pulsante per toglierlo.
 fn allegati_in_attesa(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione) {
     if sessione.allegati_chat.is_empty() {
         return;
@@ -167,18 +151,14 @@ fn allegati_in_attesa(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione) {
 }
 
 pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<Azione>) {
-    let argomento = sessione.argomento_chat();
     let in_attesa = match &sessione.in_corso {
         Some(Lavoro::Chat { testo, allegati }) => Some((testo.clone(), allegati.clone())),
         _ => None,
     };
     let libero = sessione.in_corso.is_none();
-    let quante = storia_di(&sessione.quadro.storia, argomento.as_deref()).len();
-    let vuota = quante == 0 && in_attesa.is_none();
+    let vuota = sessione.quadro.storia.is_empty() && in_attesa.is_none();
     let altezza_massima = ui.available_height();
 
-    // La scheda parte in alto e cresce verso il basso. Quando riempie la colonna,
-    // i messaggi scorrono al suo interno.
     egui::Frame::new()
         .fill(tema.pannello)
         .stroke(Stroke::new(1.0, tema.bordo))
@@ -187,99 +167,124 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            ui.horizontal(|ui| {
+            // Intestazione con contesto attivo (Traguardo Roadmap o Pagina aperta)
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Chat").strong().size(14.0));
-                match &argomento {
-                    Some(id) => chip(ui, &if inglese() { format!("on {id}") } else { format!("su {id}") }, tema.accento),
-                    None => chip(ui, t("coordinatore"), tema.tenue),
+                if let Some((_, titolo)) = &sessione.traguardo_attivo {
+                    chip(ui, &format!("🎯 {titolo}"), tema.accento);
+                    if ui
+                        .add(egui::Button::new(RichText::new("×").color(tema.tenue)).frame(false))
+                        .on_hover_text(t("Sgancia il traguardo"))
+                        .clicked()
+                    {
+                        azioni.push(Azione::SganciaTraguardo);
+                    }
+                } else if let Selezione::Pagina(id) = &sessione.selezione {
+                    chip(ui, &if inglese() { format!("on {id}") } else { format!("su {id}") }, tema.tenue);
+                } else {
+                    chip(ui, t("progetto"), tema.tenue);
                 }
             });
 
             if vuota {
-                // A chat vuota c'è più spazio per spiegare e per scrivere.
-                ui.add_space(4.0);
-                let spiegazione = match &argomento {
-                    Some(id) if inglese() => format!("Here you talk to the owner of {id}. Ask about the page, the build or the code, think things through together, or say what must change: it gets written into the page."),
-                    Some(id) => format!("Qui parli con il responsabile di {id}. Chiedigli della pagina, della build o del codice, ragiona con lui, oppure digli cosa deve cambiare: lo scrive nella pagina."),
-                    None => t("Qui parli con il coordinatore, che vede tutto il progetto. Chiedigli a che punto siamo o come stanno insieme le parti: le domande sui dettagli le gira alla pagina responsabile. Se gli dici cosa vuoi costruire, lo scrive nella pagina giusta.").to_string(),
-                };
-                ui.add(egui::Label::new(RichText::new(spiegazione).color(tema.tenue).size(12.5)).wrap());
-                if sessione.quadro.tipo_agente == "finto" {
-                    ui.add_space(2.0);
-                    riquadro(ui, tema.fondo_avviso, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(t("Agente finto: non capisce il linguaggio. Per scrivere usa dominio/pagina: testo. Per chiedere comincia con ?, e al coordinatore ?dominio/pagina: domanda."))
-                                    .color(tema.avviso)
-                                    .size(12.0),
-                            )
-                            .wrap(),
-                        );
-                    });
-                }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t(
+                            "Parla normalmente con l'AI per progettare o sviluppare il gioco: lavora direttamente sul codice e tiene aggiornate da sola le Pagine descrittive e la Roadmap.",
+                        ))
+                        .color(tema.tenue)
+                        .size(12.5),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
             } else {
                 egui::ScrollArea::vertical()
-                    .max_height((altezza_massima - 190.0).max(120.0))
+                    .max_height((altezza_massima - 210.0).max(120.0))
                     .auto_shrink([false, true])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        let ultimo = quante.saturating_sub(1);
-                        let voci = storia_di(&sessione.quadro.storia, argomento.as_deref());
-                        for (i, voce) in voci.into_iter().enumerate() {
-                            fumetto(ui, tema, &voce.messaggio, &voce.allegati);
-                            let risposte = Risposte { testi: &mut sessione.risposte, attive: i == ultimo && libero && !voce.annullato };
-                            risposta(ui, tema, voce, risposte, azioni);
-                            ui.add_space(4.0);
+                        for voce in &sessione.quadro.storia {
+                            fumetto(ui, tema, &voce.messaggio, &voce.allegati, voce.traguardo.as_deref());
+                            ui.add_space(3.0);
+                            risposta(ui, tema, voce, azioni);
+                            ui.add_space(6.0);
                         }
                         if let Some((testo, allegati)) = &in_attesa {
                             let nomi: Vec<String> = allegati.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                            fumetto(ui, tema, testo, &nomi);
+                            let tr = sessione.traguardo_attivo.as_ref().map(|(_, t)| t.as_str());
+                            fumetto(ui, tema, testo, &nomi, tr);
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                tenue(ui, tema, if argomento.is_some() { t("Ci penso…") } else { t("Il coordinatore ci pensa…") });
+                                let msg = if sessione.stato_lavoro.is_empty() {
+                                    t("L'agente sta lavorando…")
+                                } else {
+                                    sessione.stato_lavoro.as_str()
+                                };
+                                tenue(ui, tema, msg);
                             });
                         }
                     });
             }
 
+            // Avviso discreto se ci sono modifiche manuali nelle pagine non ancora applicate
+            let quante_diff = sessione.quadro.diff.voci.len();
+            if quante_diff > 0 {
+                ui.add_space(4.0);
+                riquadro(ui, tema.fondo_avviso, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if inglese() {
+                                format!("{quante_diff} manual page edit(s) pending: they will be included, or click Apply above.")
+                            } else {
+                                format!("Hai {quante_diff} modifiche manuali nelle pagine: verranno incluse, oppure premi Applica in alto.")
+                            })
+                            .color(tema.avviso)
+                            .size(11.5),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+
+            ui.add_space(4.0);
             allegati_in_attesa(ui, tema, sessione);
 
-            // La casella è più alta a chat vuota, e cresce con il testo fino a qualche riga.
-            let minime = if vuota { 4 } else { 1 };
-            let righe = sessione.testo_chat.lines().count().clamp(minime, 8);
-            let campo = ui.add(
+            let campo = ui.add_enabled(
+                libero,
                 egui::TextEdit::multiline(&mut sessione.testo_chat)
-                    .hint_text(t("Chiedi o scrivi cosa vuoi, con parole tue…"))
                     .desired_width(f32::INFINITY)
-                    .desired_rows(righe)
-                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+                    .desired_rows(3)
+                    .hint_text(if sessione.traguardo_attivo.is_some() {
+                        t("Descrivi dettagli o premi Invio per sviluppare questo traguardo…")
+                    } else {
+                        t("Scrivi cosa vuoi costruire, cambiare o chiedere…")
+                    }),
             );
-            let invio = campo.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-            let pronto = libero && (!sessione.testo_chat.trim().is_empty() || !sessione.allegati_chat.is_empty());
+            let invio = campo.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+            if invio {
+                sessione.testo_chat = sessione.testo_chat.trim_end_matches('\n').to_string();
+            }
+
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if pulsante(ui, t("Allega"), libero)
-                    .on_hover_text(t("Scegli uno o più file. Puoi anche trascinarli sulla finestra."))
-                    .clicked()
-                {
-                    if let Some(scelti) = rfd::FileDialog::new().set_title(t("Allega file")).pick_files() {
-                        for percorso in scelti {
-                            if !sessione.allegati_chat.contains(&percorso) {
-                                sessione.allegati_chat.push(percorso);
+                if pulsante(ui, t("Allega"), libero).clicked() {
+                    if let Some(file) = rfd::FileDialog::new().set_title(t("Allega file")).pick_files() {
+                        for f in file {
+                            if !sessione.allegati_chat.contains(&f) {
+                                sessione.allegati_chat.push(f);
                             }
                         }
                     }
                 }
-                tenue(ui, tema, t("Invio per mandare")).on_hover_text(t("Maiusc+Invio per andare a capo"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let manda = ui.add_enabled(
-                        pronto,
-                        egui::Button::new(RichText::new(t("Invia")).color(tema.su_accento).strong())
-                            .fill(tema.accento)
-                            .corner_radius(CornerRadius::same(7)),
-                    );
-                    if (manda.clicked() || invio) && pronto {
-                        azioni.push(Azione::Chat(std::mem::take(&mut sessione.testo_chat).trim().to_string()));
+                    let puo_inviare = libero && (!sessione.testo_chat.trim().is_empty() || !sessione.allegati_chat.is_empty());
+                    if (pulsante_pieno(ui, tema, t("Invia"), puo_inviare).clicked() || (invio && puo_inviare)) && puo_inviare {
+                        let testo = std::mem::take(&mut sessione.testo_chat);
+                        azioni.push(Azione::Chat(testo));
                     }
                 });
             });

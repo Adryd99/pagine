@@ -70,6 +70,7 @@ pub fn freccia(p: &Painter, r: Rect, aperta: bool, colore: Color32) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Strumento {
+    Roadmap,
     Albero,
     Mappa,
     Valori,
@@ -78,6 +79,7 @@ pub enum Strumento {
     Ingranaggio,
     Sole,
     Luna,
+    Esporta,
 }
 
 fn spezzata(p: &Painter, r: Rect, punti: &[(f32, f32)], tratto: Stroke) {
@@ -90,6 +92,12 @@ fn spezzata(p: &Painter, r: Rect, punti: &[(f32, f32)], tratto: Stroke) {
 pub fn strumento(p: &Painter, r: Rect, quale: Strumento, colore: Color32) {
     let t = Stroke::new(1.3, colore);
     match quale {
+        Strumento::Roadmap => {
+            // Una bandierina su tre tappe: indica percorso e avanzamento.
+            spezzata(p, r, &[(3.5, 13.5), (3.5, 2.5), (12.5, 4.5), (12.5, 8.8), (3.5, 7.8)], t);
+            p.circle(punto(r, 8.5, 12.2), r.width() * 0.08, colore, Stroke::NONE);
+            p.circle(punto(r, 12.2, 12.2), r.width() * 0.08, colore, Stroke::NONE);
+        }
         Strumento::Albero => {
             spezzata(p, r, &[(2.5, 3.5), (6.5, 3.5), (7.7, 4.9), (13.5, 4.9), (13.5, 12.5), (2.5, 12.5), (2.5, 3.5)], t);
         }
@@ -103,6 +111,12 @@ pub fn strumento(p: &Painter, r: Rect, quale: Strumento, colore: Color32) {
             spezzata(p, r, &[(2.5, 11.0), (13.5, 11.0)], t);
             p.circle(punto(r, 9.5, 5.0), r.width() * 0.11, colore, Stroke::NONE);
             p.circle(punto(r, 5.5, 11.0), r.width() * 0.11, colore, Stroke::NONE);
+        }
+        Strumento::Esporta => {
+            // Un foglio da cui esce una freccia verso l'alto.
+            spezzata(p, r, &[(3.0, 9.0), (3.0, 13.5), (13.0, 13.5), (13.0, 9.0)], t);
+            spezzata(p, r, &[(8.0, 10.5), (8.0, 2.5)], t);
+            spezzata(p, r, &[(5.0, 5.5), (8.0, 2.5), (11.0, 5.5)], t);
         }
         Strumento::Casa => {
             spezzata(p, r, &[(2.0, 8.0), (8.0, 2.5), (14.0, 8.0)], t);

@@ -19,7 +19,7 @@ use crate::{Errore, Esito};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Modifica {
     pub pagina: String,
-    /// `creata` oppure `aggiornata`.
+    /// `creata`, `aggiornata`, `riscritta` oppure `eliminata`.
     pub azione: String,
     pub aggiunta: String,
     /// Il testo della pagina prima del messaggio; manca se la pagina non esisteva.
@@ -55,6 +55,15 @@ pub struct VoceChat {
     /// Le domande girate dal coordinatore alle pagine responsabili, con le loro risposte.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub girate: Vec<Girata>,
+    /// File di codice creati o modificati durante questo scambio (flusso Chat-First).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_codice: Vec<String>,
+    /// Traguardi della roadmap avanzati o aggiunti durante questo scambio.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aggiornamenti_roadmap: Vec<String>,
+    /// Traguardo della roadmap su cui si stava lavorando, se indicato.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traguardo: Option<String>,
 }
 
 /// La cartella del progetto in cui finiscono gli allegati della chat.
@@ -108,6 +117,18 @@ pub fn leggi_storia(radice: &Path) -> Esito<Vec<VoceChat>> {
         return Ok(Vec::new());
     }
     Ok(serde_json::from_str(&fs::read_to_string(file)?)?)
+}
+
+pub fn scrivi_storia_pub(radice: &Path, storia: &[VoceChat]) -> Esito<()> {
+    scrivi_storia(radice, storia)
+}
+
+pub fn conserva_allegato_pub(radice: &Path, origine: &Path) -> Esito<PathBuf> {
+    conserva_allegato(radice, origine)
+}
+
+pub fn differenze_pub(prima: &str, dopo: &str) -> String {
+    differenze(prima, dopo)
 }
 
 fn scrivi_storia(radice: &Path, storia: &[VoceChat]) -> Esito<()> {
@@ -216,6 +237,43 @@ pub fn rispondi_alle_domande(radice: &Path, id: &str, risposte: &[(String, Strin
     }
     scrivi_testo_pagina(&radice, id, &nuovo)?;
     Ok(valide.len())
+}
+
+/// Qualcosa che la persona ha tolto o cambiato nelle pagine dopo l'ultima build.
+/// Alla build successiva il coordinatore ripulisce il codice di tutto il progetto.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Ritocco {
+    /// Il messaggio della chat da cui nasce: serve per toglierlo se viene annullato.
+    pub id: String,
+    pub cosa: String,
+    pub pagine: Vec<String>,
+}
+
+fn file_ritocchi(radice: &Path) -> PathBuf {
+    dir_interna(radice).join("ritocchi.json")
+}
+
+pub fn leggi_ritocchi(radice: &Path) -> Esito<Vec<Ritocco>> {
+    let file = file_ritocchi(&assoluto(radice));
+    if !file.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str(&fs::read_to_string(file)?)?)
+}
+
+pub fn scrivi_ritocchi(radice: &Path, ritocchi: &[Ritocco]) -> Esito<()> {
+    fs::create_dir_all(dir_interna(radice))?;
+    fs::write(file_ritocchi(radice), format!("{}\n", serde_json::to_string_pretty(ritocchi)?))?;
+    Ok(())
+}
+
+/// Cosa è cambiato tra due testi, riga per riga: prima ciò che è sparito, poi ciò che è nuovo.
+fn differenze(prima: &str, dopo: &str) -> String {
+    let righe = |t: &str| t.lines().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let (vecchie, nuove) = (righe(prima), righe(dopo));
+    let mut esito: Vec<String> = vecchie.iter().filter(|r| !nuove.contains(r)).map(|r| format!("− {r}")).collect();
+    esito.extend(nuove.iter().filter(|r| !vecchie.contains(r)).map(|r| format!("+ {r}")));
+    esito.join("\n")
 }
 
 /// A quante pagine il coordinatore può girare una domanda in un solo messaggio.
@@ -336,21 +394,38 @@ pub fn archivia(
 
     let mut modifiche = Vec::new();
     for m in &risposta.modifiche {
-        let aggiunta = m.testo.trim();
-        if aggiunta.is_empty() {
-            continue;
-        }
+        let testo_nuovo = m.testo.trim();
         let id = indirizzo_pulito(&m.pagina)?;
         let prima = leggi_testo_pagina(&radice, &id)?;
-        let nuovo = match &prima {
-            Some(p) => format!("{}\n{aggiunta}", p.trim_end()),
-            None => aggiunta.to_string(),
+        let (azione, aggiunta) = match (m.azione.trim(), &prima) {
+            // Eliminare: la pagina sparisce. Il suo codice lo toglie la prossima build.
+            ("elimina", Some(_)) => {
+                cancella_pagina(&radice, &id)?;
+                ("eliminata", "Pagina eliminata.".to_string())
+            }
+            ("elimina", None) => continue,
+            // Riscrivere: il testo nuovo prende il posto di quello vecchio, così ciò che è stato tolto non lascia traccia.
+            ("riscrivi", Some(p)) if !testo_nuovo.is_empty() => {
+                if p.trim() == testo_nuovo {
+                    continue;
+                }
+                scrivi_testo_pagina(&radice, &id, testo_nuovo)?;
+                ("riscritta", differenze(p, testo_nuovo))
+            }
+            _ if testo_nuovo.is_empty() => continue,
+            (_, Some(p)) => {
+                scrivi_testo_pagina(&radice, &id, &format!("{}\n{testo_nuovo}", p.trim_end()))?;
+                ("aggiornata", testo_nuovo.to_string())
+            }
+            (_, None) => {
+                scrivi_testo_pagina(&radice, &id, testo_nuovo)?;
+                ("creata", testo_nuovo.to_string())
+            }
         };
-        scrivi_testo_pagina(&radice, &id, &nuovo)?;
         modifiche.push(Modifica {
             pagina: id.clone(),
-            azione: if prima.is_some() { "aggiornata" } else { "creata" }.to_string(),
-            aggiunta: aggiunta.to_string(),
+            azione: azione.to_string(),
+            aggiunta,
             prima,
             dopo: leggi_testo_pagina(&radice, &id)?.unwrap_or_default(),
         });
@@ -369,7 +444,22 @@ pub fn archivia(
             .map(|p| p.strip_prefix(&radice).unwrap_or(p).to_string_lossy().replace('\\', "/"))
             .collect(),
         girate,
+        file_codice: Vec::new(),
+        aggiornamenti_roadmap: Vec::new(),
+        traguardo: None,
     };
+    // Se qualcosa è stato tolto o cambiato, la prossima build dovrà ripulire il codice di tutto il progetto.
+    let toccate: Vec<String> =
+        voce.modifiche.iter().filter(|m| m.azione == "riscritta" || m.azione == "eliminata").map(|m| m.pagina.clone()).collect();
+    if !toccate.is_empty() {
+        let mut ritocchi = leggi_ritocchi(&radice)?;
+        let cosa = match risposta.ritocco.trim() {
+            "" => voce.messaggio.clone(),
+            detto => detto.to_string(),
+        };
+        ritocchi.push(Ritocco { id: voce.id.clone(), cosa, pagine: toccate });
+        scrivi_ritocchi(&radice, &ritocchi)?;
+    }
     storia.push(voce.clone());
     scrivi_storia(&radice, &storia)?;
     Ok(voce)
@@ -391,7 +481,9 @@ pub fn annulla(radice: &Path, id_messaggio: &str) -> Esito<VoceChat> {
         ultime.insert(m.pagina.as_str(), m);
     }
     for m in ultime.values() {
-        if leggi_testo_pagina(&radice, &m.pagina)?.as_deref() != Some(m.dopo.as_str()) {
+        let attuale = leggi_testo_pagina(&radice, &m.pagina)?;
+        let intatta = if m.azione == "eliminata" { attuale.is_none() } else { attuale.as_deref() == Some(m.dopo.as_str()) };
+        if !intatta {
             return Err(Errore(format!(
                 "La pagina \"{}\" è cambiata dopo quel messaggio: non posso annullare da solo.",
                 m.pagina
@@ -407,6 +499,9 @@ pub fn annulla(radice: &Path, id_messaggio: &str) -> Esito<VoceChat> {
         }
     }
     storia[posizione].annullato = true;
+    // Un ritocco annullato non va più ripulito dal codice.
+    let ritocchi: Vec<Ritocco> = leggi_ritocchi(&radice)?.into_iter().filter(|r| r.id != id_messaggio).collect();
+    scrivi_ritocchi(&radice, &ritocchi)?;
     scrivi_storia(&radice, &storia)?;
     Ok(storia[posizione].clone())
 }

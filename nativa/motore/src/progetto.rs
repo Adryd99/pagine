@@ -61,6 +61,9 @@ pub struct Config {
     pub agente: Option<ConfigAgente>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ferro: Option<ConfigFerro>,
+    /// Cartella del codice di un progetto già esistente importato in Pagine (assoluta o relativa al progetto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codice: Option<String>,
     /// Le pagine che sono documenti (visione, stile, appunti): si leggono, ma non diventano codice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documenti: Vec<String>,

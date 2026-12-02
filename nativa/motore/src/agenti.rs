@@ -21,6 +21,7 @@ use crate::blocco::{Parti, Riepilogo};
 use crate::chat::VoceChat;
 use crate::profili::Profilo;
 use crate::progetto::{slug, Config, ConfigAgente, Pagina, Progetto, Relazione, ValoreProposto, Valori};
+use crate::roadmap::{AggiornamentoRoadmap, Milestone, Roadmap, Traguardo};
 use crate::{prompt, Errore, Esito};
 
 /// Il tempo massimo per una chiamata all'agente. Rispondere in chat o riassumere una pagina è breve.
@@ -150,6 +151,9 @@ pub struct Inoltro {
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct ModificaProposta {
+    /// `aggiungi` (se manca), `riscrivi` (il testo è la pagina intera, nuova) oppure `elimina`.
+    #[serde(default)]
+    pub azione: String,
     #[serde(default)]
     pub pagina: String,
     #[serde(default)]
@@ -167,6 +171,19 @@ pub struct RispostaArchivia {
     /// Solo il coordinatore: le domande da girare alle pagine responsabili.
     #[serde(default)]
     pub inoltra: Vec<Inoltro>,
+    /// Se qualcosa è stato tolto o cambiato: cosa, in poche parole. Serve a ripulire il codice.
+    #[serde(default)]
+    pub ritocco: String,
+}
+
+/// Ciò che serve per ripulire il codice dopo che la persona ha tolto o cambiato qualcosa nelle pagine.
+pub struct RichiestaPulizia<'a> {
+    pub ritocchi: &'a [crate::chat::Ritocco],
+    /// Le pagine eliminate dall'ultima build: i loro file sono già stati cancellati.
+    pub eliminate: &'a [String],
+    pub profilo: &'a dyn Profilo,
+    pub config: &'a Config,
+    pub dir_build: &'a Path,
 }
 
 /// Il modo per fermare un lavoro lungo dall'esterno: chi lavora lo guarda spesso,
@@ -191,16 +208,148 @@ impl Interruttore {
 
 pub const MESSAGGIO_INTERROTTO: &str = "Interrotto.";
 
+/// Richiesta per generare (o aggiornare) la Roadmap a partire dal GDD.
+pub struct RichiestaRoadmap<'a> {
+    pub gdd: &'a str,
+    pub progetto: &'a Progetto,
+    pub roadmap_precedente: Option<&'a Roadmap>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct PaginaIniziale {
+    #[serde(default)]
+    pub pagina: String,
+    #[serde(default)]
+    pub testo: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct RispostaRoadmap {
+    #[serde(default)]
+    pub milestone: Vec<Milestone>,
+    #[serde(default)]
+    pub pagine_iniziali: Vec<PaginaIniziale>,
+}
+
+/// Richiesta per l'agente unico con visione completa sul codice (sia Chat-First sia Build da Diff).
+pub struct RichiestaCodice<'a> {
+    /// Messaggio della chat oppure istruzione di build dal diff manuale.
+    pub richiesta: &'a str,
+    /// True se arriva da «Build» su modifiche manuali alle pagine, false se dalla Chat.
+    pub da_diff: bool,
+    /// Diff esatto delle pagine modificate a mano, se presente.
+    pub diff_pagine: Option<&'a str>,
+    pub progetto: &'a Progetto,
+    pub valori: &'a Valori,
+    pub gdd: Option<&'a str>,
+    pub roadmap: Option<&'a Roadmap>,
+    pub traguardo: Option<&'a Traguardo>,
+    pub pagina_aperta: Option<&'a str>,
+    pub storia: &'a [VoceChat],
+    pub allegati: &'a [PathBuf],
+    pub profilo: &'a dyn Profilo,
+    pub config: &'a Config,
+    pub dir_build: &'a Path,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct RispostaCodice {
+    #[serde(default)]
+    pub risposta: String,
+    /// Breve sintesi tecnica delle modifiche fatte al codice (vuota se solo risposta a una domanda).
+    #[serde(default)]
+    pub riepilogo_codice: String,
+    /// Eventuali nuovi valori regolabili dall'IDE introdotti o richiesti.
+    #[serde(default)]
+    pub valori: Vec<ValoreSync>,
+}
+
+/// Un cursore proposto durante la sincronizzazione dopo una modifica al codice.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ValoreSync {
+    #[serde(default)]
+    pub pagina: String,
+    #[serde(default)]
+    pub chiave: String,
+    #[serde(default)]
+    pub etichetta: String,
+    #[serde(default)]
+    pub valore: Option<f64>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub da: String,
+}
+
+/// Richiesta per il passo di Sync: traduce il diff reale del codice in pagine umane e stato roadmap.
+pub struct RichiestaSync<'a> {
+    pub richiesta_utente: &'a str,
+    pub risposta_codice: &'a str,
+    pub diff_codice: &'a str,
+    pub file_toccati: &'a [String],
+    pub progetto: &'a Progetto,
+    pub valori: &'a Valori,
+    pub roadmap: Option<&'a Roadmap>,
+    pub traguardo: Option<&'a Traguardo>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct RispostaSync {
+    #[serde(default)]
+    pub modifiche: Vec<ModificaProposta>,
+    #[serde(default)]
+    pub valori: Vec<ValoreSync>,
+    #[serde(default)]
+    pub roadmap: Vec<AggiornamentoRoadmap>,
+}
+
+/// Richiesta di reverse-engineering: legge un codebase già esistente (e l'eventuale GDD)
+/// per estrarre la struttura a domini/pagine in linguaggio umano, i cursori e la roadmap con stato reale.
+pub struct RichiestaAnalisiCodice<'a> {
+    pub progetto: &'a Progetto,
+    pub gdd: Option<&'a str>,
+    pub roadmap_precedente: Option<&'a Roadmap>,
+    pub profilo: &'a dyn Profilo,
+    pub config: &'a Config,
+    pub dir_build: &'a Path,
+    pub albero_codice: &'a str,
+    pub anteprima_codice: &'a str,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct RispostaAnalisiCodice {
+    #[serde(default)]
+    pub riepilogo: String,
+    #[serde(default)]
+    pub pagine: Vec<PaginaIniziale>,
+    #[serde(default)]
+    pub valori: Vec<ValoreSync>,
+    #[serde(default)]
+    pub milestone: Vec<Milestone>,
+}
+
 pub trait Agente: Send {
     fn nome(&self) -> String;
     /// Dà all'agente l'interruttore da guardare mentre lavora. Chi non sa fermarsi lo ignora.
     fn imposta_interruttore(&mut self, _interruttore: Interruttore) {}
     fn capisci(&mut self, richiesta: &RichiestaCapisci) -> Esito<RispostaCapisci>;
+    /// Toglie dal codice di tutto il progetto ogni traccia di ciò che la persona ha tolto dalle pagine.
+    fn pulisci(&mut self, richiesta: &RichiestaPulizia) -> Esito<()>;
     /// Legge tutto il progetto e restituisce la guida comune, come testo.
     fn coordina(&mut self, richiesta: &RichiestaCoordina) -> Esito<String>;
     fn scrivi(&mut self, richiesta: &RichiestaLavoro) -> Esito<()>;
     fn controlla(&mut self, richiesta: &RichiestaLavoro) -> Esito<()>;
     fn archivia(&mut self, richiesta: &RichiestaArchivia) -> Esito<RispostaArchivia>;
+    /// Init: trasforma il GDD in Milestone e Traguardi collegati alle pagine.
+    fn genera_roadmap(&mut self, richiesta: &RichiestaRoadmap) -> Esito<RispostaRoadmap>;
+    /// Agente unico con visione completa sul codice (Ferro / Node / Prova): Chat-First o Applica Diff.
+    fn lavora_su_codice(&mut self, richiesta: &RichiestaCodice) -> Esito<RispostaCodice>;
+    /// Specchio Vivente: aggiorna le pagine umane, i cursori e la roadmap a partire dal diff reale del codice.
+    fn sincronizza_spec(&mut self, richiesta: &RichiestaSync) -> Esito<RispostaSync>;
+    /// Importazione di un progetto già esistente: legge il codice (sola lettura) ed estrae struttura, pagine umane e stato roadmap.
+    fn analizza_codice(&mut self, richiesta: &RichiestaAnalisiCodice) -> Esito<RispostaAnalisiCodice>;
 }
 
 // ---------------------------------------------------------------- processi
@@ -228,7 +377,22 @@ fn trova_programma(nome: &str) -> PathBuf {
             }
         }
     }
+    // Fallback Windows per agy installato in %LOCALAPPDATA%\agy\bin\agy.exe anche prima del refresh del PATH.
+    if nome.eq_ignore_ascii_case("agy") {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let candidato = PathBuf::from(local_app).join("agy").join("bin").join("agy.exe");
+            if candidato.is_file() {
+                return candidato;
+            }
+        }
+    }
     diretto.to_path_buf()
+}
+
+/// Ritorna `true` se `agy` è installato nel PATH o nella cartella standard di Windows.
+pub fn agy_disponibile() -> bool {
+    let trovato = trova_programma("agy");
+    trovato.is_file() || (!cfg!(windows) && Command::new("agy").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok())
 }
 
 /// Ferma un processo e tutti quelli che ha avviato. Su Windows un comando `.cmd` avvia
@@ -537,6 +701,12 @@ impl Agente for ClaudeAgente {
         Ok(testo.trim().to_string())
     }
 
+    fn pulisci(&mut self, r: &RichiestaPulizia) -> Esito<()> {
+        // Qui il coordinatore può scrivere in tutti i moduli: è l'unico momento in cui succede.
+        self.chiama(TipoLavoro::Coordinatore, &argomenti_di_lavoro(r.profilo, r.config)?, &prompt::pulisci(r)?, r.dir_build)
+            .map(|_| ())
+    }
+
     fn scrivi(&mut self, r: &RichiestaLavoro) -> Esito<()> {
         self.chiama(TipoLavoro::Codice, &argomenti_di_lavoro(r.profilo, r.config)?, &prompt::scrivi(r)?, r.dir_build).map(|_| ())
     }
@@ -564,6 +734,264 @@ impl Agente for ClaudeAgente {
         let codice = richiesta.contesto.dir_build.as_deref();
         estrai_json(&self.chiedi_in(TipoLavoro::Chat, &prompt::archivia(richiesta), &cartelle, codice)?)
     }
+
+    fn genera_roadmap(&mut self, r: &RichiestaRoadmap) -> Esito<RispostaRoadmap> {
+        estrai_json(&self.chiedi(TipoLavoro::Coordinatore, &prompt::genera_roadmap(r), &[])?)
+    }
+
+    fn lavora_su_codice(&mut self, r: &RichiestaCodice) -> Esito<RispostaCodice> {
+        fs::create_dir_all(r.dir_build)?;
+        let mut argomenti = argomenti_di_lavoro(r.profilo, r.config)?;
+        for allegato in r.allegati {
+            if let Some(cartella) = allegato.parent() {
+                let s = cartella.to_string_lossy().into_owned();
+                if !argomenti.contains(&s) {
+                    argomenti.push("--add-dir".into());
+                    argomenti.push(s);
+                }
+            }
+        }
+        let lavoro = if r.da_diff { TipoLavoro::Codice } else { TipoLavoro::Chat };
+        let testo = self.chiama(lavoro, &argomenti, &prompt::lavora_su_codice(r)?, r.dir_build)?;
+        match estrai_json::<RispostaCodice>(&testo) {
+            Ok(parsed)
+                if !parsed.risposta.trim().is_empty()
+                    || !parsed.riepilogo_codice.trim().is_empty()
+                    || !parsed.valori.is_empty() =>
+            {
+                Ok(parsed)
+            }
+            _ => Ok(RispostaCodice {
+                risposta: testo.trim().to_string(),
+                riepilogo_codice: String::new(),
+                valori: Vec::new(),
+            }),
+        }
+    }
+
+    fn sincronizza_spec(&mut self, r: &RichiestaSync) -> Esito<RispostaSync> {
+        estrai_json(&self.chiedi(TipoLavoro::Riepilogo, &prompt::sincronizza_spec(r), &[])?)
+    }
+
+    fn analizza_codice(&mut self, r: &RichiestaAnalisiCodice) -> Esito<RispostaAnalisiCodice> {
+        let extra = r.profilo.permessi_agente(r.config)?.cartelle_extra;
+        estrai_json(&self.chiedi_in(TipoLavoro::Coordinatore, &prompt::analizza_codice(r), &extra, Some(r.dir_build))?)
+    }
+}
+
+// ---------------------------------------------------------------- Antigravity CLI (agy)
+
+pub struct AgyAgente {
+    comando: String,
+    config: ConfigAgente,
+    modello_forzato: Option<String>,
+    interruttore: Option<Interruttore>,
+}
+
+/// Gli argomenti per `agy` quando lavora sul codice nella cartella di build.
+pub fn argomenti_lavoro_agy(profilo: &dyn Profilo, config: &Config) -> Esito<Vec<String>> {
+    let extra = profilo.permessi_agente(config)?;
+    let mut argomenti: Vec<String> = vec!["--mode".into(), "accept-edits".into()];
+    if !extra.comandi.is_empty() {
+        // In modalità headless (-p) serve approvare i comandi del profilo (es. cargo check/test).
+        argomenti.push("--dangerously-skip-permissions".into());
+    }
+    for cartella in &extra.cartelle_extra {
+        argomenti.push("--add-dir".into());
+        argomenti.push(cartella.to_string_lossy().into_owned());
+    }
+    Ok(argomenti)
+}
+
+impl AgyAgente {
+    fn chiama(&self, lavoro: TipoLavoro, argomenti: &[String], testo: &str, cartella: &Path) -> Esito<String> {
+        let mut tutti: Vec<String> = vec![
+            "--output-format".into(),
+            "text".into(),
+            "--disable-slash-commands".into(),
+        ];
+        tutti.extend(argomenti_modello(&self.config, lavoro, self.modello_forzato.as_deref())?);
+        tutti.extend(argomenti.iter().cloned());
+
+        // Su Windows la riga di comando ha un limite di ~32 KB: se il prompt è molto lungo
+        // lo salviamo in un file temporaneo e chiediamo ad agy di leggerlo.
+        let mut temp_prompt: Option<PathBuf> = None;
+        if testo.len() <= 20_000 {
+            tutti.push("-p".into());
+            tutti.push(testo.to_string());
+        } else {
+            let dir_tmp = std::env::temp_dir();
+            let file_tmp = dir_tmp.join(format!("pagine-agy-{}-{}.txt", std::process::id(), ora_in_millisecondi()));
+            fs::write(&file_tmp, testo)?;
+            tutti.push("--add-dir".into());
+            tutti.push(dir_tmp.to_string_lossy().into_owned());
+            tutti.push("-p".into());
+            tutti.push(format!(
+                "Read the file {} completely and follow all instructions inside it. Reply ONLY with the requested output.",
+                file_tmp.display()
+            ));
+            temp_prompt = Some(file_tmp);
+        }
+
+        let r = esegui_interrompibile(&self.comando, &tutti, Some(cartella), "", attesa_per(lavoro), self.interruttore.as_ref());
+        if let Some(f) = temp_prompt {
+            let _ = fs::remove_file(f);
+        }
+
+        if r.errori.ends_with("Tempo scaduto.") {
+            return Err(Errore(format!(
+                "Antigravity CLI (agy) non ha finito entro {} minuti, e l'ho fermato. Riprova.",
+                attesa_per(lavoro).as_secs() / 60
+            )));
+        }
+        if self.interruttore.as_ref().map(|i| i.richiesto()).unwrap_or(false) {
+            return Err(Errore::nuovo(MESSAGGIO_INTERROTTO));
+        }
+        let insieme = format!("{}{}", r.uscita, r.errori);
+        if insieme.contains("not logged in") || insieme.contains("Failed to authenticate") || insieme.contains("unauthenticated") {
+            return Err(Errore::nuovo(
+                "Antigravity CLI (agy) non ha effettuato il login. Apri un terminale, avvia \"agy\", fai il login e riprova.",
+            ));
+        }
+        if r.codice != 0 {
+            let messaggio = if r.errori.trim().is_empty() { r.uscita.trim() } else { r.errori.trim() };
+            let breve: String = messaggio.chars().take(500).collect();
+            return Err(Errore(format!("Antigravity CLI (agy) si è fermato con un errore: {breve}")));
+        }
+        if r.uscita.trim().is_empty() {
+            let err = r.errori.trim();
+            if !err.is_empty() {
+                let breve: String = err.chars().take(500).collect();
+                return Err(Errore(format!("Antigravity CLI (agy) non ha prodotto risposta: {breve}")));
+            }
+            return Err(Errore::nuovo("Antigravity CLI (agy) ha terminato senza produrre nessuna risposta."));
+        }
+        Ok(r.uscita)
+    }
+
+    fn chiedi(&self, lavoro: TipoLavoro, testo: &str, cartelle: &[PathBuf]) -> Esito<String> {
+        self.chiedi_in(lavoro, testo, cartelle, None)
+    }
+
+    fn chiedi_in(&self, lavoro: TipoLavoro, testo: &str, cartelle: &[PathBuf], lavoro_in: Option<&Path>) -> Esito<String> {
+        let vuota = std::env::temp_dir().join(format!("pagine-agy-{}-{}", std::process::id(), ora_in_millisecondi()));
+        fs::create_dir_all(&vuota)?;
+        let mut argomenti: Vec<String> = Vec::new();
+        for cartella in cartelle {
+            argomenti.push("--add-dir".into());
+            argomenti.push(cartella.to_string_lossy().into_owned());
+        }
+        let esito = self.chiama(lavoro, &argomenti, testo, lavoro_in.unwrap_or(&vuota));
+        let _ = fs::remove_dir_all(&vuota);
+        esito
+    }
+}
+
+impl Agente for AgyAgente {
+    fn imposta_interruttore(&mut self, interruttore: Interruttore) {
+        self.interruttore = Some(interruttore);
+    }
+
+    fn nome(&self) -> String {
+        match self.modello_forzato.clone().or_else(|| pieno(&self.config.modello)) {
+            Some(m) => format!("agy ({m})"),
+            None => "agy".to_string(),
+        }
+    }
+
+    fn capisci(&mut self, richiesta: &RichiestaCapisci) -> Esito<RispostaCapisci> {
+        estrai_json(&self.chiedi(TipoLavoro::Riepilogo, &prompt::capisci(richiesta), &[])?)
+    }
+
+    fn coordina(&mut self, r: &RichiestaCoordina) -> Esito<String> {
+        fs::create_dir_all(r.dir_build)?;
+        let mut argomenti: Vec<String> = Vec::new();
+        for cartella in &r.profilo.permessi_agente(r.config)?.cartelle_extra {
+            argomenti.push("--add-dir".into());
+            argomenti.push(cartella.to_string_lossy().into_owned());
+        }
+        let testo = self.chiama(TipoLavoro::Coordinatore, &argomenti, &prompt::coordina(r)?, r.dir_build)?;
+        if testo.trim().is_empty() {
+            return Err(Errore::nuovo("Il coordinatore non ha scritto nessuna guida."));
+        }
+        Ok(testo.trim().to_string())
+    }
+
+    fn pulisci(&mut self, r: &RichiestaPulizia) -> Esito<()> {
+        self.chiama(TipoLavoro::Coordinatore, &argomenti_lavoro_agy(r.profilo, r.config)?, &prompt::pulisci(r)?, r.dir_build)
+            .map(|_| ())
+    }
+
+    fn scrivi(&mut self, r: &RichiestaLavoro) -> Esito<()> {
+        self.chiama(TipoLavoro::Codice, &argomenti_lavoro_agy(r.profilo, r.config)?, &prompt::scrivi(r)?, r.dir_build)
+            .map(|_| ())
+    }
+
+    fn controlla(&mut self, r: &RichiestaLavoro) -> Esito<()> {
+        self.chiama(TipoLavoro::Controlli, &argomenti_lavoro_agy(r.profilo, r.config)?, &prompt::controlla(r)?, r.dir_build)
+            .map(|_| ())
+    }
+
+    fn archivia(&mut self, richiesta: &RichiestaArchivia) -> Esito<RispostaArchivia> {
+        let mut cartelle: Vec<PathBuf> = Vec::new();
+        for allegato in richiesta.allegati {
+            if let Some(cartella) = allegato.parent() {
+                if !cartelle.iter().any(|c| c == cartella) {
+                    cartelle.push(cartella.to_path_buf());
+                }
+            }
+        }
+        for cartella in &richiesta.contesto.cartelle_extra {
+            if !cartelle.contains(cartella) {
+                cartelle.push(cartella.clone());
+            }
+        }
+        let codice = richiesta.contesto.dir_build.as_deref();
+        estrai_json(&self.chiedi_in(TipoLavoro::Chat, &prompt::archivia(richiesta), &cartelle, codice)?)
+    }
+
+    fn genera_roadmap(&mut self, r: &RichiestaRoadmap) -> Esito<RispostaRoadmap> {
+        estrai_json(&self.chiedi(TipoLavoro::Coordinatore, &prompt::genera_roadmap(r), &[])?)
+    }
+
+    fn lavora_su_codice(&mut self, r: &RichiestaCodice) -> Esito<RispostaCodice> {
+        fs::create_dir_all(r.dir_build)?;
+        let mut argomenti = argomenti_lavoro_agy(r.profilo, r.config)?;
+        for allegato in r.allegati {
+            if let Some(cartella) = allegato.parent() {
+                let s = cartella.to_string_lossy().into_owned();
+                if !argomenti.contains(&s) {
+                    argomenti.push("--add-dir".into());
+                    argomenti.push(s);
+                }
+            }
+        }
+        let lavoro = if r.da_diff { TipoLavoro::Codice } else { TipoLavoro::Chat };
+        let testo = self.chiama(lavoro, &argomenti, &prompt::lavora_su_codice(r)?, r.dir_build)?;
+        match estrai_json::<RispostaCodice>(&testo) {
+            Ok(parsed)
+                if !parsed.risposta.trim().is_empty()
+                    || !parsed.riepilogo_codice.trim().is_empty()
+                    || !parsed.valori.is_empty() =>
+            {
+                Ok(parsed)
+            }
+            _ => Ok(RispostaCodice {
+                risposta: testo.trim().to_string(),
+                riepilogo_codice: String::new(),
+                valori: Vec::new(),
+            }),
+        }
+    }
+
+    fn sincronizza_spec(&mut self, r: &RichiestaSync) -> Esito<RispostaSync> {
+        estrai_json(&self.chiedi(TipoLavoro::Riepilogo, &prompt::sincronizza_spec(r), &[])?)
+    }
+
+    fn analizza_codice(&mut self, r: &RichiestaAnalisiCodice) -> Esito<RispostaAnalisiCodice> {
+        let extra = r.profilo.permessi_agente(r.config)?.cartelle_extra;
+        estrai_json(&self.chiedi_in(TipoLavoro::Coordinatore, &prompt::analizza_codice(r), &extra, Some(r.dir_build))?)
+    }
 }
 
 // ---------------------------------------------------------------- agente finto
@@ -576,6 +1004,8 @@ pub struct Chiamate {
     pub controlla: Vec<String>,
     /// Quante volte è stato chiamato il coordinatore.
     pub coordina: u32,
+    /// I ritocchi ricevuti a ogni pulizia del codice.
+    pub pulisci: Vec<Vec<String>>,
     /// La guida ricevuta a ogni scrittura di codice.
     pub guide: Vec<String>,
 }
@@ -693,6 +1123,11 @@ impl Agente for FintoAgente {
         Ok(testo)
     }
 
+    fn pulisci(&mut self, r: &RichiestaPulizia) -> Esito<()> {
+        self.annota(|c| c.pulisci.push(r.ritocchi.iter().map(|x| x.cosa.clone()).collect()));
+        self.pausa()
+    }
+
     fn scrivi(&mut self, r: &RichiestaLavoro) -> Esito<()> {
         self.annota(|c| c.scrivi.push(r.pagina.id.clone()));
         self.annota(|c| c.guide.push(r.guida.to_string()));
@@ -774,6 +1209,19 @@ impl Agente for FintoAgente {
                 continue;
             }
 
+            // `-dominio/pagina` elimina una pagina; `=dominio/pagina: testo` la riscrive da capo.
+            if let Some(pagina) = riga.strip_prefix('-').filter(|p| p.contains('/') && !p.contains(' ')) {
+                modifiche.push(ModificaProposta { azione: "elimina".to_string(), pagina: pagina.to_string(), testo: String::new() });
+                continue;
+            }
+            if let Some((pagina, testo)) = riga.strip_prefix('=').and_then(|r| r.split_once(':')) {
+                modifiche.push(ModificaProposta {
+                    azione: "riscrivi".to_string(),
+                    pagina: pagina.trim().to_string(),
+                    testo: testo.trim().replace(" / ", "\n"),
+                });
+                continue;
+            }
             let diretta = riga.split_once(':').filter(|(indirizzo, testo)| {
                 indirizzo.contains('/')
                     && !testo.trim().is_empty()
@@ -781,9 +1229,9 @@ impl Agente for FintoAgente {
             });
             match diretta {
                 Some((indirizzo, testo)) => {
-                    modifiche.push(ModificaProposta { pagina: indirizzo.to_string(), testo: testo.trim().to_string() })
+                    modifiche.push(ModificaProposta { pagina: indirizzo.to_string(), testo: testo.trim().to_string(), ..Default::default() })
                 }
-                None => modifiche.push(ModificaProposta { pagina: sottinteso.clone(), testo: riga.to_string() }),
+                None => modifiche.push(ModificaProposta { pagina: sottinteso.clone(), testo: riga.to_string(), ..Default::default() }),
             }
         }
         let mut nomi: Vec<String> = Vec::new();
@@ -802,7 +1250,238 @@ impl Agente for FintoAgente {
         if !r.allegati.is_empty() {
             risposta.push_str(&format!(" Allegati ricevuti: {}.", r.allegati.len()));
         }
-        Ok(RispostaArchivia { risposta, modifiche, domande, inoltra })
+        Ok(RispostaArchivia { risposta, modifiche, domande, inoltra, ritocco: String::new() })
+    }
+
+    fn genera_roadmap(&mut self, r: &RichiestaRoadmap) -> Esito<RispostaRoadmap> {
+        self.pausa()?;
+        let mut milestone = Vec::new();
+        let mut pagine_iniziali = Vec::new();
+        let mut corrente_titolo = "Milestone 1: Fondamenta".to_string();
+        let mut corrente_traguardi = Vec::new();
+        let mut m_idx = 1usize;
+        let mut t_idx = 1usize;
+
+        for riga in r.gdd.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(h) = riga.strip_prefix("## ").or_else(|| riga.strip_prefix("# ")) {
+                if !corrente_traguardi.is_empty() {
+                    milestone.push(Milestone {
+                        id: format!("m{m_idx}"),
+                        titolo: corrente_titolo.clone(),
+                        descrizione: String::new(),
+                        traguardi: std::mem::take(&mut corrente_traguardi),
+                    });
+                    m_idx += 1;
+                }
+                corrente_titolo = h.trim().to_string();
+            } else if let Some(voce) = riga.strip_prefix("- ").or_else(|| riga.strip_prefix("* ")) {
+                let titolo = voce.trim().to_string();
+                let nome = slug(&titolo).chars().take(24).collect::<String>();
+                let dom = slug(&corrente_titolo).chars().take(16).collect::<String>();
+                let pagina = format!("{}/{}", if dom.is_empty() { "gioco" } else { &dom }, if nome.is_empty() { "voce" } else { &nome });
+                corrente_traguardi.push(crate::roadmap::Traguardo {
+                    id: format!("t{t_idx}"),
+                    titolo: titolo.clone(),
+                    descrizione: format!("Implementa: {titolo}"),
+                    stato: crate::roadmap::StatoTraguardo::DaFare,
+                    pagine: vec![pagina.clone()],
+                    extra: false,
+                });
+                pagine_iniziali.push(PaginaIniziale {
+                    pagina,
+                    testo: format!("{titolo}\n(Pianificato dal GDD)"),
+                });
+                t_idx += 1;
+            }
+        }
+        if !corrente_traguardi.is_empty() {
+            milestone.push(Milestone {
+                id: format!("m{m_idx}"),
+                titolo: corrente_titolo,
+                descrizione: String::new(),
+                traguardi: corrente_traguardi,
+            });
+        }
+        if milestone.is_empty() {
+            milestone.push(Milestone {
+                id: "m1".to_string(),
+                titolo: "Milestone 1: Prototipo iniziale".to_string(),
+                descrizione: "Prima versione giocabile dal GDD.".to_string(),
+                traguardi: vec![crate::roadmap::Traguardo {
+                    id: "t1".to_string(),
+                    titolo: "Loop principale".to_string(),
+                    descrizione: r.gdd.lines().next().unwrap_or("Prototipo base").to_string(),
+                    stato: crate::roadmap::StatoTraguardo::DaFare,
+                    pagine: vec!["gioco/loop".to_string()],
+                    extra: false,
+                }],
+            });
+        }
+        Ok(RispostaRoadmap { milestone, pagine_iniziali })
+    }
+
+    fn lavora_su_codice(&mut self, r: &RichiestaCodice) -> Esito<RispostaCodice> {
+        self.pausa()?;
+        fs::create_dir_all(r.dir_build)?;
+        let nome_file = if r.da_diff {
+            "diff_applicato.txt".to_string()
+        } else if let Some(t) = r.traguardo {
+            format!("{}.txt", slug(&t.id))
+        } else if let Some(p) = r.pagina_aperta {
+            format!("{}.txt", slug(p))
+        } else {
+            "gioco.txt".to_string()
+        };
+        let contenuto = if let Some(diff) = r.diff_pagine {
+            format!("Applicato diff manuale:\n{diff}\n")
+        } else {
+            format!("Implementato da chat:\n{}\n", r.richiesta)
+        };
+        fs::write(r.dir_build.join(&nome_file), &contenuto)?;
+        Ok(RispostaCodice {
+            risposta: if r.da_diff {
+                format!("Ho applicato le modifiche delle pagine al codice ({nome_file}).")
+            } else {
+                format!("Fatto! Ho aggiornato il codice ({nome_file}) in base alla tua richiesta.")
+            },
+            riepilogo_codice: format!("Aggiornato {nome_file}"),
+            valori: Vec::new(),
+        })
+    }
+
+    fn sincronizza_spec(&mut self, r: &RichiestaSync) -> Esito<RispostaSync> {
+        self.pausa()?;
+        let mut modifiche = Vec::new();
+        let mut roadmap = Vec::new();
+
+        if let Some(t) = r.traguardo {
+            let pagina = t.pagine.first().cloned().unwrap_or_else(|| format!("gioco/{}", slug(&t.titolo)));
+            modifiche.push(ModificaProposta {
+                azione: "aggiungi".to_string(),
+                pagina: pagina.clone(),
+                testo: format!("Aggiornato in base a: {}", r.richiesta_utente.lines().next().unwrap_or("")),
+            });
+            roadmap.push(AggiornamentoRoadmap {
+                id: t.id.clone(),
+                stato: "completato".to_string(),
+                titolo: t.titolo.clone(),
+                descrizione: t.descrizione.clone(),
+                pagine: vec![pagina],
+            });
+        } else if let Some((ind, testo)) = r
+            .richiesta_utente
+            .split_once(':')
+            .filter(|(a, b)| a.contains('/') && !b.trim().is_empty() && a.len() < 40)
+        {
+            modifiche.push(ModificaProposta {
+                azione: "aggiungi".to_string(),
+                pagina: ind.trim().to_string(),
+                testo: testo.trim().to_string(),
+            });
+        } else if !r.file_toccati.is_empty() {
+            // Se non era una richiesta su un traguardo né un diff puro, annota nella prima pagina o in generale/gioco
+            if !r.richiesta_utente.starts_with("Applica al codice") {
+                let target = r
+                    .progetto
+                    .pagine
+                    .iter()
+                    .find(|p| !p.documento)
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| "gioco/panoramica".to_string());
+                modifiche.push(ModificaProposta {
+                    azione: "aggiungi".to_string(),
+                    pagina: target,
+                    testo: r.richiesta_utente.trim().to_string(),
+                });
+            }
+        }
+        Ok(RispostaSync { modifiche, valori: Vec::new(), roadmap })
+    }
+
+    fn analizza_codice(&mut self, r: &RichiestaAnalisiCodice) -> Esito<RispostaAnalisiCodice> {
+        self.pausa()?;
+        let mut pagine = Vec::new();
+        let mut nomi_file_lower = Vec::new();
+        for riga in r.albero_codice.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let percorso = riga.trim_start_matches("- ").split(" (").next().unwrap_or("").trim();
+            if percorso.is_empty() || percorso.ends_with("Cargo.toml") || percorso.ends_with("package.json") {
+                continue;
+            }
+            nomi_file_lower.push(percorso.to_lowercase());
+            let senza_est = percorso.rsplit_once('.').map(|(a, _)| a).unwrap_or(percorso);
+            let parti: Vec<&str> = senza_est.split('/').filter(|p| !p.is_empty() && *p != "src").collect();
+            let (dom, nome) = match parti.as_slice() {
+                [] => continue,
+                [solo] => ("gioco".to_string(), slug(solo)),
+                [primo, .., ultimo] => (slug(primo), slug(ultimo)),
+            };
+            if dom.is_empty() || nome.is_empty() || matches!(nome.as_str(), "mod" | "lib" | "main" | "index") {
+                continue;
+            }
+            let id = format!("{dom}/{nome}");
+            if !pagine.iter().any(|p: &PaginaIniziale| p.pagina == id) {
+                pagine.push(PaginaIniziale {
+                    pagina: id,
+                    testo: format!("Funzionalità estratta dal codice esistente ({percorso})."),
+                });
+            }
+        }
+        if pagine.is_empty() {
+            pagine.push(PaginaIniziale {
+                pagina: "gioco/panoramica".to_string(),
+                testo: "Panoramica del progetto estratta dal codice esistente.".to_string(),
+            });
+        }
+
+        let milestone = if let Some(gdd) = r.gdd.filter(|g| !g.trim().is_empty()) {
+            let mut rm = self.genera_roadmap(&RichiestaRoadmap {
+                gdd,
+                progetto: r.progetto,
+                roadmap_precedente: r.roadmap_precedente,
+            })?;
+            // Segna come completati i traguardi le cui parole chiave compaiono già nei file di codice.
+            for ms in &mut rm.milestone {
+                for tr in &mut ms.traguardi {
+                    let parole: Vec<String> = tr
+                        .titolo
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| w.len() >= 4)
+                        .map(|w| w.to_lowercase())
+                        .collect();
+                    let trovato = parole.iter().any(|w| nomi_file_lower.iter().any(|f| f.contains(w)));
+                    if trovato {
+                        tr.stato = crate::roadmap::StatoTraguardo::Completato;
+                    }
+                }
+            }
+            rm.milestone
+        } else {
+            let traguardi = pagine
+                .iter()
+                .enumerate()
+                .map(|(i, p)| crate::roadmap::Traguardo {
+                    id: format!("t{}", i + 1),
+                    titolo: p.pagina.replace('/', " · "),
+                    descrizione: p.testo.clone(),
+                    stato: crate::roadmap::StatoTraguardo::Completato,
+                    pagine: vec![p.pagina.clone()],
+                    extra: false,
+                })
+                .collect();
+            vec![Milestone {
+                id: "m1".to_string(),
+                titolo: "Già implementato nel codice".to_string(),
+                descrizione: "Sistemi rilevati durante l'importazione del codebase esistente.".to_string(),
+                traguardi,
+            }]
+        };
+
+        Ok(RispostaAnalisiCodice {
+            riepilogo: format!("Estratte {} pagine dal codice esistente.", pagine.len()),
+            pagine,
+            valori: Vec::new(),
+            milestone,
+        })
     }
 }
 
@@ -818,6 +1497,14 @@ pub fn crea_agente(config: &Config, tipo: Option<&str>, modello: Option<&str>) -
             modello_forzato: modello.map(str::to_string),
             interruttore: None,
         })),
-        altro => Err(Errore(format!("Agente sconosciuto: \"{altro}\". Quelli disponibili sono: claude, finto."))),
+        "agy" | "antigravity" | "gemini" => Ok(Box::new(AgyAgente {
+            comando: da_config.comando.clone().unwrap_or_else(|| "agy".to_string()),
+            config: da_config,
+            modello_forzato: modello.map(str::to_string),
+            interruttore: None,
+        })),
+        altro => Err(Errore(format!(
+            "Agente sconosciuto: \"{altro}\". Quelli disponibili sono: agy, claude, finto."
+        ))),
     }
 }

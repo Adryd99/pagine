@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use pagine_motore::agenti::{argomenti_di_lavoro, argomenti_modello, scelta_per, TipoLavoro};
+use pagine_motore::agenti::{argomenti_di_lavoro, argomenti_lavoro_agy, argomenti_modello, crea_agente, scelta_per, TipoLavoro};
 use pagine_motore::build::dir_build_di;
 use pagine_motore::profili::{profilo_di, Controllo, Modulo};
 use pagine_motore::progetto::{leggi_config, scrivi_config, Config, ConfigAgente, ConfigFerro, Cursore, SceltaLavoro, Valori};
@@ -235,4 +235,50 @@ fn riscrivere_la_configurazione_conserva_le_voci_sconosciute() {
     assert_eq!(riletta["agente"]["personale"], 7);
     assert_eq!(riletta["agente"]["impegno"], "high");
     assert_eq!(riletta["agente"]["tipo"], "finto");
+}
+
+#[test]
+fn agy_crea_agente_riconosce_agy_antigravity_e_gemini() {
+    for tipo in ["agy", "antigravity", "gemini"] {
+        let mut c = config("prova");
+        c.agente = Some(ConfigAgente {
+            tipo: Some(tipo.to_string()),
+            modello: Some("gemini-4-neon-medium".to_string()),
+            ..Default::default()
+        });
+        let agente = crea_agente(&c, None, None).unwrap();
+        assert!(agente.nome().starts_with("agy"), "nome inatteso per {tipo}: {}", agente.nome());
+    }
+}
+
+#[test]
+fn agy_ferro_aggiunge_cartella_engine_e_permessi_di_scrittura() {
+    let c = config_ferro();
+    let profilo = profilo_di(&c).unwrap();
+    let argomenti = argomenti_lavoro_agy(profilo.as_ref(), &c).unwrap();
+    assert!(argomenti.contains(&"--mode".to_string()));
+    assert!(argomenti.contains(&"accept-edits".to_string()));
+    assert!(argomenti.contains(&"--dangerously-skip-permissions".to_string()));
+    let dove = argomenti.iter().position(|a| a == "--add-dir").unwrap();
+    assert_eq!(PathBuf::from(&argomenti[dove + 1]), PathBuf::from("/engine/ferro"));
+}
+
+#[test]
+fn agy_node_usa_modalita_accept_edits_senza_bypass_permessi() {
+    let c = config("node");
+    let profilo = profilo_di(&c).unwrap();
+    let argomenti = argomenti_lavoro_agy(profilo.as_ref(), &c).unwrap();
+    assert!(argomenti.contains(&"--mode".to_string()));
+    assert!(argomenti.contains(&"accept-edits".to_string()));
+    assert!(!argomenti.contains(&"--dangerously-skip-permissions".to_string()));
+}
+
+#[test]
+fn agy_codice_esistente_abilita_esecuzione_comandi_headless() {
+    let c = config("codice");
+    let profilo = profilo_di(&c).unwrap();
+    let argomenti = argomenti_lavoro_agy(profilo.as_ref(), &c).unwrap();
+    assert!(argomenti.contains(&"--mode".to_string()));
+    assert!(argomenti.contains(&"accept-edits".to_string()));
+    assert!(argomenti.contains(&"--dangerously-skip-permissions".to_string()));
 }
