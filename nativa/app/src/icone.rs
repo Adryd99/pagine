@@ -74,6 +74,7 @@ pub enum Strumento {
     Albero,
     Mappa,
     Valori,
+    Asset3d,
     Casa,
     Codice,
     Ingranaggio,
@@ -111,6 +112,12 @@ pub fn strumento(p: &Painter, r: Rect, quale: Strumento, colore: Color32) {
             spezzata(p, r, &[(2.5, 11.0), (13.5, 11.0)], t);
             p.circle(punto(r, 9.5, 5.0), r.width() * 0.11, colore, Stroke::NONE);
             p.circle(punto(r, 5.5, 11.0), r.width() * 0.11, colore, Stroke::NONE);
+        }
+        Strumento::Asset3d => {
+            // Un cubo isometrico 3D per modelli e animazioni Kimodo.
+            spezzata(p, r, &[(8.0, 2.0), (13.5, 5.0), (13.5, 11.0), (8.0, 14.0), (2.5, 11.0), (2.5, 5.0), (8.0, 2.0)], t);
+            spezzata(p, r, &[(2.5, 5.0), (8.0, 8.0), (13.5, 5.0)], t);
+            spezzata(p, r, &[(8.0, 8.0), (8.0, 14.0)], t);
         }
         Strumento::Esporta => {
             // Un foglio da cui esce una freccia verso l'alto.

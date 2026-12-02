@@ -563,6 +563,9 @@ pub fn lavora_su_codice(r: &RichiestaCodice) -> Esito<String> {
     } else {
         r.allegati.iter().map(|p| format!("- {}", p.display())).collect::<Vec<_>>().join("\n")
     };
+    let asset_3d = crate::asset::leggi_catalogo(&r.progetto.radice)
+        .map(|c| c.come_contesto_prompt())
+        .unwrap_or_else(|_| "Nessun asset 3D o animazione Kimodo registrato nel progetto.".to_string());
 
     let blocco_compito = if r.da_diff {
         format!(
@@ -625,6 +628,9 @@ Lavori direttamente nella cartella del codice del gioco: puoi leggere, creare e 
 ### Valori / Cursori regolabili
 {valori}
 
+### Asset 3D e Animazioni (NVIDIA Kimodo AMD)
+{asset_3d}
+
 ### Allegati
 {allegati}
 
@@ -659,6 +665,7 @@ Nota sui cursori (`valori`): se la persona chiede un valore regolabile/configura
         roadmap = roadmap,
         pagine = if pagine.is_empty() { "Ancora nessuna pagina.".to_string() } else { pagine.join("\n\n") },
         valori = if valori.is_empty() { "Nessuno.".to_string() } else { valori.join("\n") },
+        asset_3d = asset_3d,
         allegati = allegati,
         storia = storia,
     ))

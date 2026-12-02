@@ -5,8 +5,10 @@
 //! e ricostruisce solo ciò che è cambiato.
 
 pub mod agenti;
+pub mod asset;
 pub mod blocco;
 pub mod build;
+pub mod bvh;
 pub mod chat;
 pub mod esporta;
 pub mod flusso;

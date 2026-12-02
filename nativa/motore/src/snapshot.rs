@@ -246,7 +246,7 @@ fn fotografa_codice_in(dir: &Path, base: &Path, mappa: &mut BTreeMap<String, Str
             continue;
         }
         // Quando Pagine vive nella stessa cartella del codebase importato, ignora i metadati di Pagine.
-        if radice && matches!(nome.as_str(), "pagine" | "progetto.json" | "valori.json") {
+        if radice && matches!(nome.as_str(), "pagine" | "progetto.json" | "valori.json" | "asset.json") {
             continue;
         }
         if matches!(nome.as_str(), "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock") {

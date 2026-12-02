@@ -1,7 +1,7 @@
 //! Lo stato dell'app: il progetto aperto, cosa è selezionato, e i lavori lunghi
 //! (build, riepilogo, chat) che girano in un filo separato per non bloccare la finestra.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pagine_motore::agenti::{crea_agente, Interruttore, TipoLavoro};
+use pagine_motore::asset::{self, CatalogoAsset, RichiestaKimodo, StatoKimodo, VoceAsset};
 use pagine_motore::blocco::{allinea_spostamenti, leggi_blocco, leggi_riepilogo, piano, scrivi_blocco, stato_pagina, Blocco, Riepilogo, Stato};
 use pagine_motore::build::{self, EsitoBreve, Evento, Passo, Resoconto, Struttura};
 use pagine_motore::chat::{self, VoceChat};
@@ -55,6 +56,10 @@ pub struct Quadro {
     pub gdd: Option<String>,
     /// Diff esatto tra le pagine attuali e l'ultimo snapshot sincronizzato col codice.
     pub diff: DiffProgetto,
+    /// Catalogo dei modelli 3D e delle animazioni Kimodo del progetto.
+    pub catalogo_asset: CatalogoAsset,
+    /// Stato del rilevamento locale di NVIDIA Kimodo (AMD).
+    pub stato_kimodo: StatoKimodo,
 }
 
 pub fn carica_quadro(radice: &Path, agente_forzato: Option<&str>) -> Esito<Quadro> {
@@ -83,12 +88,16 @@ pub fn carica_quadro(radice: &Path, agente_forzato: Option<&str>) -> Esito<Quadr
     let roadmap = roadmap::leggi_roadmap(&progetto.radice)?;
     let gdd = roadmap::leggi_gdd(&progetto.radice)?;
     let diff = snapshot::calcola_diff(&progetto.radice)?;
+    let catalogo_asset = asset::leggi_catalogo(&progetto.radice)?;
+    let stato_kimodo = asset::rileva_kimodo(&progetto.config);
     Ok(Quadro {
         insieme_da_fare: build::serve_insieme(&progetto, &blocco).unwrap_or(false),
         guida,
         roadmap,
         gdd,
         diff,
+        catalogo_asset,
+        stato_kimodo,
         struttura,
         da_costruire: piano(&progetto, &blocco),
         valori: leggi_valori(&progetto.radice)?,
@@ -123,6 +132,8 @@ pub enum Selezione {
     Roadmap,
     Mappa,
     Valori,
+    /// Modelli 3D e animazioni generate con NVIDIA Kimodo (AMD).
+    Asset,
     /// La struttura del codice prodotto.
     Build,
     Pagina(String),
@@ -171,6 +182,46 @@ pub enum Lavoro {
     RigeneraRoadmap,
     Capisci(String),
     Chat { testo: String, allegati: Vec<PathBuf> },
+}
+
+/// Modulo di importazione per un nuovo modello 3D nella vista Asset.
+#[derive(Default)]
+pub struct BozzaModello3d {
+    pub file_origine: Option<PathBuf>,
+    pub nome: String,
+    pub pagina: String,
+    pub note: String,
+}
+
+/// Modulo di generazione animazioni 3D con NVIDIA Kimodo (AMD).
+pub struct BozzaKimodo {
+    pub nome: String,
+    pub prompt: String,
+    pub durata_secondi: f64,
+    pub passi: u32,
+    pub seme: i64,
+    pub backend: String,
+    pub esporta_fbx: bool,
+    pub modello_asset: String,
+    pub pagina: String,
+    pub note: String,
+}
+
+impl Default for BozzaKimodo {
+    fn default() -> Self {
+        BozzaKimodo {
+            nome: String::new(),
+            prompt: String::new(),
+            durata_secondi: 4.0,
+            passi: 50,
+            seme: 42,
+            backend: "vulkan".to_string(),
+            esporta_fbx: false,
+            modello_asset: String::new(),
+            pagina: String::new(),
+            note: String::new(),
+        }
+    }
 }
 
 /// A che punto è una pagina durante la build.
@@ -300,6 +351,8 @@ enum Messaggio {
     Build(Result<Resoconto, String>),
     BuildDiff(Result<EsitoBuildDiff, String>),
     AnalisiCodice(Result<EsitoAnalisi, String>),
+    KimodoLog(String),
+    Kimodo(Result<VoceAsset, String>),
     InitGdd(Result<EsitoInit, String>),
     Capito(Result<(), String>),
     Archiviato(Result<VoceChat, String>),
@@ -351,6 +404,26 @@ pub struct Sessione {
     pub inizio_lavoro: Option<Instant>,
     /// Eventuale errore dell'ultimo messaggio in chat (resta visibile finché non viene chiuso).
     pub errore_chat: Option<String>,
+    /// Bozza del modulo di importazione modelli 3D.
+    pub bozza_modello: BozzaModello3d,
+    /// Asset 3D e animazioni selezionati con checkbox per l'integrazione multipla in chat.
+    pub asset_selezionati: BTreeSet<String>,
+    /// Preview 3D interattiva dell'animazione BVH aperta nella vista Asset 3D.
+    pub anteprima: Option<crate::anteprima::AnteprimaAnimazione>,
+    /// Bozza del generatore di animazioni NVIDIA Kimodo (AMD).
+    pub bozza_kimodo: BozzaKimodo,
+    /// Testo multi-riga per accodare più animazioni Kimodo insieme (`nome | durata | prompt`).
+    pub bozza_batch_kimodo: String,
+    /// Coda indipendente di animazioni Kimodo (gira in parallelo alla Chat/Build, una alla volta su GPU AMD per evitare OOM).
+    pub coda_kimodo: VecDeque<RichiestaKimodo>,
+    /// Animazione Kimodo attualmente in generazione.
+    pub kimodo_attivo: Option<RichiestaKimodo>,
+    pub kimodo_interruttore: Option<Interruttore>,
+    pub kimodo_inizio: Option<Instant>,
+    pub kimodo_stato: String,
+    pub kimodo_log: Vec<String>,
+    pub kimodo_fatti: usize,
+    pub kimodo_totali: usize,
     agente_forzato: Option<String>,
     tx: Sender<Messaggio>,
     rx: Receiver<Messaggio>,
@@ -360,6 +433,16 @@ impl Sessione {
     pub fn apri(radice: &Path, agente_forzato: Option<String>) -> Esito<Self> {
         let quadro = carica_quadro(radice, agente_forzato.as_deref())?;
         let bozza_gdd = quadro.gdd.clone().unwrap_or_default();
+        let mut bozza_kimodo = BozzaKimodo::default();
+        if let Some(k) = &quadro.progetto.config.kimodo {
+            if let Some(b) = &k.backend {
+                bozza_kimodo.backend = b.clone();
+            }
+            if let Some(p) = k.passi {
+                bozza_kimodo.passi = p;
+            }
+            bozza_kimodo.esporta_fbx = k.esporta_fbx;
+        }
         let (tx, rx) = channel();
         Ok(Sessione {
             radice: quadro.progetto.radice.clone(),
@@ -390,6 +473,19 @@ impl Sessione {
             log_lavoro: Vec::new(),
             inizio_lavoro: None,
             errore_chat: None,
+            bozza_modello: BozzaModello3d::default(),
+            asset_selezionati: BTreeSet::new(),
+            anteprima: None,
+            bozza_kimodo,
+            bozza_batch_kimodo: String::new(),
+            coda_kimodo: VecDeque::new(),
+            kimodo_attivo: None,
+            kimodo_interruttore: None,
+            kimodo_inizio: None,
+            kimodo_stato: String::new(),
+            kimodo_log: Vec::new(),
+            kimodo_fatti: 0,
+            kimodo_totali: 0,
             agente_forzato,
             tx,
             rx,
@@ -473,6 +569,22 @@ impl Sessione {
     pub fn allinea_snapshot(&mut self) -> Esito<()> {
         snapshot::salva_snapshot(&self.radice)?;
         self.ricarica()
+    }
+
+    pub fn apri_anteprima(&mut self, id: &str) -> Esito<()> {
+        let Some(voce) = self.quadro.catalogo_asset.voce(id).cloned() else {
+            return Err(Errore(format!("Animazione \"{id}\" non trovata nel catalogo.")));
+        };
+        let profilo = profilo_di(&self.quadro.progetto.config)?;
+        let dir_build = build::dir_build_di(&self.radice, profilo.as_ref(), &self.quadro.progetto.config)?;
+        let Some(file_bvh) = pagine_motore::bvh::trova_bvh_per_asset(&dir_build, &voce) else {
+            return Err(Errore(format!(
+                "Non trovo il file .bvh di \"{id}\" per la preview 3D (rigenera l'animazione con Kimodo)."
+            )));
+        };
+        let anim = pagine_motore::bvh::carica_bvh(&file_bvh)?;
+        self.anteprima = Some(crate::anteprima::AnteprimaAnimazione::nuova(voce.id, anim));
+        Ok(())
     }
 
     pub fn conferma(&mut self, id: &str) -> Esito<()> {
@@ -703,6 +815,105 @@ impl Sessione {
         });
     }
 
+    /// Aggiunge un'animazione alla coda Kimodo (indipendente da Chat/Build) e avvia subito se la GPU è libera.
+    pub fn accoda_kimodo(&mut self, req: RichiestaKimodo, ctx: &egui::Context) {
+        if self.kimodo_attivo.is_none() && self.coda_kimodo.is_empty() {
+            self.kimodo_fatti = 0;
+            self.kimodo_totali = 0;
+        }
+        self.coda_kimodo.push_back(req);
+        self.kimodo_totali += 1;
+        self.avanza_coda_kimodo(ctx);
+    }
+
+    /// Analizza righe nel formato `nome | durata | prompt` (o `nome | prompt`) e le accoda tutte su Kimodo.
+    pub fn accoda_batch_kimodo(&mut self, testo: &str, ctx: &egui::Context) -> Esito<usize> {
+        let mut aggiunte = 0usize;
+        let b = &self.bozza_kimodo;
+        let backend = b.backend.clone();
+        let passi = b.passi;
+        let seme_base = b.seme;
+        let esporta_fbx = b.esporta_fbx;
+        let modello_asset = (!b.modello_asset.trim().is_empty()).then(|| b.modello_asset.clone());
+        let pagina = (!b.pagina.trim().is_empty()).then(|| b.pagina.clone());
+        let durata_default = b.durata_secondi;
+
+        for (i, riga) in testo.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).enumerate() {
+            let parti: Vec<&str> = riga.split('|').map(str::trim).collect();
+            let (nome, durata, prompt) = match parti.as_slice() {
+                [n, d, p, ..] if !n.is_empty() && !p.is_empty() => {
+                    let dur = d.trim_end_matches('s').trim().replace(',', ".").parse::<f64>().unwrap_or(durata_default);
+                    (*n, dur, *p)
+                }
+                [n, p] if !n.is_empty() && !p.is_empty() => (*n, durata_default, *p),
+                _ => continue,
+            };
+            self.accoda_kimodo(
+                RichiestaKimodo {
+                    nome: nome.to_string(),
+                    prompt: prompt.to_string(),
+                    durata_secondi: durata.clamp(0.5, 20.0),
+                    passi,
+                    seme: seme_base + i as i64,
+                    backend: backend.clone(),
+                    esporta_fbx,
+                    modello_asset: modello_asset.clone(),
+                    pagina: pagina.clone(),
+                    note: String::new(),
+                },
+                ctx,
+            );
+            aggiunte += 1;
+        }
+        if aggiunte == 0 {
+            return Err(Errore::nuovo("Scrivi almeno una riga nel formato: nome | durata | prompt"));
+        }
+        Ok(aggiunte)
+    }
+
+    /// Se la GPU è libera e ci sono animazioni in coda, avvia la prossima su un thread dedicato.
+    pub fn avanza_coda_kimodo(&mut self, ctx: &egui::Context) {
+        if self.kimodo_attivo.is_some() {
+            return;
+        }
+        let Some(req) = self.coda_kimodo.pop_front() else {
+            return;
+        };
+        let interr = Interruttore::nuovo();
+        self.kimodo_stato = format!("Kimodo AMD sta generando «{}»…", req.nome);
+        self.kimodo_log.clear();
+        self.kimodo_inizio = Some(Instant::now());
+        self.kimodo_interruttore = Some(interr.clone());
+        self.kimodo_attivo = Some(req.clone());
+
+        let radice = self.radice.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let manda = |m: Messaggio| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let esito = asset::genera_animazione_kimodo(&radice, &req, Some(&interr), &mut |riga| {
+                manda(Messaggio::KimodoLog(riga.to_string()));
+            })
+            .map_err(|e| e.0);
+            manda(Messaggio::Kimodo(esito));
+        });
+    }
+
+    /// Ferma la generazione Kimodo in corso e svuota la coda in attesa.
+    pub fn interrompi_kimodo(&mut self) {
+        self.coda_kimodo.clear();
+        if let Some(i) = &self.kimodo_interruttore {
+            i.interrompi();
+        }
+    }
+
+    pub fn kimodo_interruzione_richiesta(&self) -> bool {
+        self.kimodo_interruttore.as_ref().map(|i| i.richiesto()).unwrap_or(false)
+    }
+
     /// Dice se una pagina è un documento (si legge, non diventa codice) oppure no.
     pub fn imposta_documento(&mut self, id: &str, documento: bool) -> Esito<()> {
         progetto::imposta_documento(&self.radice, id, documento)?;
@@ -823,6 +1034,36 @@ impl Sessione {
                             self.selezione = Selezione::Roadmap;
                         }
                         Err(e) => errori.push(e),
+                    }
+                    if let Err(e) = self.ricarica_tutto() {
+                        errori.push(e.0);
+                    }
+                }
+                Messaggio::KimodoLog(testo) => {
+                    let pulito = testo.trim().to_string();
+                    if !pulito.is_empty() {
+                        if self.kimodo_log.last().map(String::as_str) != Some(pulito.as_str()) {
+                            self.kimodo_log.push(pulito.clone());
+                            if self.kimodo_log.len() > 30 {
+                                let eccesso = self.kimodo_log.len() - 30;
+                                self.kimodo_log.drain(..eccesso);
+                            }
+                        }
+                        self.kimodo_stato = pulito;
+                    }
+                }
+                Messaggio::Kimodo(esito) => {
+                    self.kimodo_attivo = None;
+                    self.kimodo_interruttore = None;
+                    self.kimodo_inizio = None;
+                    self.kimodo_stato.clear();
+                    self.kimodo_fatti += 1;
+                    if let Err(e) = esito {
+                        errori.push(e);
+                    }
+                    if self.coda_kimodo.is_empty() {
+                        self.kimodo_fatti = 0;
+                        self.kimodo_totali = 0;
                     }
                     if let Err(e) = self.ricarica_tutto() {
                         errori.push(e.0);

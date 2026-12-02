@@ -57,6 +57,26 @@ pub enum Azione {
     BuildDiff,
     /// Analizza il codice esistente (e l'eventuale GDD) ed estrae struttura, pagine umane e stato roadmap.
     AnalizzaCodice,
+    /// Importa il modello 3D selezionato nella vista Asset 3D.
+    ImportaModello3d,
+    /// Elimina un modello 3D o un'animazione Kimodo dal progetto.
+    EliminaAsset(String),
+    /// Avvia o accoda NVIDIA Kimodo (AMD) per generare l'animazione configurata nella vista Asset 3D.
+    GeneraKimodo,
+    /// Accoda più animazioni insieme dal riquadro batch (`nome | durata | prompt`).
+    AccodaBatchKimodo,
+    /// Ferma la generazione Kimodo in corso e svuota la coda residua.
+    InterrompiKimodo,
+    /// Rimuove un elemento in attesa dalla coda Kimodo.
+    RimuoviDaCodaKimodo(usize),
+    /// Sceglie la cartella locale di NVIDIA Kimodo (kimodo.cpp o kimodo ROCm).
+    ConfiguraCartellaKimodo,
+    /// Precompila la chat con un prompt pronto per integrare nel codice l'asset 3D / animazione scelto.
+    IntegraAssetInChat(String),
+    /// Precompila la chat con tutti gli asset 3D e le animazioni selezionati tramite checkbox.
+    IntegraAssetSelezionati,
+    /// Apre la preview 3D interattiva di un'animazione BVH generata con Kimodo.
+    AnteprimaAnimazione(String),
     /// Salva lo snapshot attuale senza toccare il codice (es. dopo correzioni di battitura).
     AllineaSnapshot,
 }

@@ -50,6 +50,20 @@ pub struct ConfigFerro {
     pub gioco: String,
 }
 
+/// Configurazione locale di NVIDIA Kimodo (versione AMD Vulkan `kimodo.cpp` o ROCm Python).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ConfigKimodo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radice: Option<String>,
+    /// `"vulkan"` (kimodo.cpp AMD), `"rocm"` (kimodo Python AMD), oppure `"cpu"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passi: Option<u32>,
+    #[serde(default)]
+    pub esporta_fbx: bool,
+}
+
 /// Il contenuto di `progetto.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Config {
@@ -61,6 +75,8 @@ pub struct Config {
     pub agente: Option<ConfigAgente>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ferro: Option<ConfigFerro>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kimodo: Option<ConfigKimodo>,
     /// Cartella del codice di un progetto già esistente importato in Pagine (assoluta o relativa al progetto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codice: Option<String>,

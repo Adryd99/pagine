@@ -890,7 +890,7 @@ fn elenca_in(dir: &Path, base: &Path, salta_metadati_pagine: bool, trovati: &mut
         let voce = voce?;
         let percorso = voce.path();
         let nome = voce.file_name().to_string_lossy().into_owned();
-        if salta_metadati_pagine && radice && matches!(nome.as_str(), "pagine" | "progetto.json" | "valori.json") {
+        if salta_metadati_pagine && radice && matches!(nome.as_str(), "pagine" | "progetto.json" | "valori.json" | "asset.json") {
             continue;
         }
         if percorso.is_dir() {

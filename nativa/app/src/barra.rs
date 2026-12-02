@@ -97,6 +97,22 @@ pub fn barra(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
                     sessione.build_aperta = !sessione.build_aperta;
                 }
             }
+            if let Some(attiva) = &sessione.kimodo_attivo {
+                let tot = sessione.kimodo_totali.max(1);
+                let num = (sessione.kimodo_fatti + 1).min(tot);
+                let sec = sessione.kimodo_inizio.map(|i| i.elapsed().as_secs()).unwrap_or(0);
+                if ui
+                    .link(
+                        RichText::new(format!("Kimodo: {} ({num}/{tot}) {:02}:{:02}", attiva.nome, sec / 60, sec % 60))
+                            .size(12.0)
+                            .color(tema.accento),
+                    )
+                    .clicked()
+                {
+                    azioni.push(Azione::Scegli(Selezione::Asset));
+                }
+                ui.spinner();
+            }
         });
     });
 

@@ -7,6 +7,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod albero;
+mod anteprima;
+mod asset;
 mod barra;
 mod chat;
 mod codice;
@@ -484,6 +486,106 @@ impl App {
                 s.avvia(Lavoro::AnalizzaCodice, ctx);
                 Ok(())
             }
+            Azione::ImportaModello3d => {
+                if let Some(file) = s.bozza_modello.file_origine.clone() {
+                    let nome = (!s.bozza_modello.nome.trim().is_empty()).then(|| s.bozza_modello.nome.clone());
+                    let pag = (!s.bozza_modello.pagina.trim().is_empty()).then(|| s.bozza_modello.pagina.clone());
+                    let note = s.bozza_modello.note.clone();
+                    let es = pagine_motore::asset::importa_modello_3d(
+                        &s.radice,
+                        &file,
+                        nome.as_deref(),
+                        pag.as_deref(),
+                        &note,
+                    );
+                    match es {
+                        Ok(_) => {
+                            s.bozza_modello = stato::BozzaModello3d::default();
+                            s.ricarica()
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            Azione::EliminaAsset(id) => {
+                pagine_motore::asset::elimina_asset(&s.radice, &id).and_then(|()| s.ricarica())
+            }
+            Azione::GeneraKimodo => {
+                let b = &s.bozza_kimodo;
+                let req = pagine_motore::asset::RichiestaKimodo {
+                    nome: b.nome.clone(),
+                    prompt: b.prompt.clone(),
+                    durata_secondi: b.durata_secondi,
+                    passi: b.passi,
+                    seme: b.seme,
+                    backend: b.backend.clone(),
+                    esporta_fbx: b.esporta_fbx,
+                    modello_asset: (!b.modello_asset.trim().is_empty()).then(|| b.modello_asset.clone()),
+                    pagina: (!b.pagina.trim().is_empty()).then(|| b.pagina.clone()),
+                    note: b.note.clone(),
+                };
+                s.accoda_kimodo(req, ctx);
+                Ok(())
+            }
+            Azione::AccodaBatchKimodo => {
+                let testo = s.bozza_batch_kimodo.clone();
+                match s.accoda_batch_kimodo(&testo, ctx) {
+                    Ok(_) => {
+                        s.bozza_batch_kimodo.clear();
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Azione::InterrompiKimodo => {
+                s.interrompi_kimodo();
+                Ok(())
+            }
+            Azione::RimuoviDaCodaKimodo(idx) => {
+                if idx < s.coda_kimodo.len() {
+                    s.coda_kimodo.remove(idx);
+                    s.kimodo_totali = s.kimodo_totali.saturating_sub(1);
+                }
+                Ok(())
+            }
+            Azione::ConfiguraCartellaKimodo => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title(t("Scegli la cartella di NVIDIA Kimodo (kimodo.cpp o kimodo)"))
+                    .pick_folder()
+                {
+                    let mut cfg = s.quadro.progetto.config.kimodo.clone().unwrap_or_default();
+                    cfg.radice = Some(dir.to_string_lossy().replace('\\', "/"));
+                    cfg.backend = Some(s.bozza_kimodo.backend.clone());
+                    cfg.passi = Some(s.bozza_kimodo.passi);
+                    cfg.esporta_fbx = s.bozza_kimodo.esporta_fbx;
+                    pagine_motore::asset::salva_config_kimodo(&s.radice, cfg).and_then(|()| s.ricarica())
+                } else {
+                    Ok(())
+                }
+            }
+            Azione::IntegraAssetInChat(id) => {
+                if let Some(voce) = s.quadro.catalogo_asset.voce(&id) {
+                    s.testo_chat = pagine_motore::asset::prompt_integrazione_asset(voce);
+                }
+                Ok(())
+            }
+            Azione::IntegraAssetSelezionati => {
+                let scelte: Vec<&pagine_motore::asset::VoceAsset> = s
+                    .quadro
+                    .catalogo_asset
+                    .voci
+                    .iter()
+                    .filter(|v| s.asset_selezionati.contains(&v.id))
+                    .collect();
+                if !scelte.is_empty() {
+                    s.testo_chat = pagine_motore::asset::prompt_integrazione_multipla(&scelte);
+                    s.asset_selezionati.clear();
+                }
+                Ok(())
+            }
+            Azione::AnteprimaAnimazione(id) => s.apri_anteprima(&id),
             Azione::AllineaSnapshot => s.allinea_snapshot(),
             Azione::CambiaTema | Azione::CambiaLingua | Azione::ChiudiProgetto | Azione::Esporta => Ok(()),
         };
@@ -785,15 +887,31 @@ impl App {
             self.errore = Some((errore, Instant::now()));
             self.buona = false;
         }
-        // I file trascinati sulla finestra diventano allegati del prossimo messaggio.
+        // Fa partire automaticamente la prossima animazione Kimodo in coda appena la GPU si libera.
+        sessione.avanza_coda_kimodo(&ctx);
+        // I file trascinati sulla finestra: se siamo nella sezione Asset 3D e sono modelli 3D, preparali per l'importazione;
+        // altrimenti diventano allegati del prossimo messaggio in chat.
         for caduto in ctx.input(|i| i.raw.dropped_files.clone()) {
             let percorso = caduto.path().to_path_buf();
-            if percorso.is_file() && !sessione.allegati_chat.contains(&percorso) {
+            if !percorso.is_file() {
+                continue;
+            }
+            let est = percorso.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            if sessione.selezione == Selezione::Asset && pagine_motore::asset::ESTENSIONI_MODELLI_3D.contains(&est.as_str()) {
+                if let Some(stem) = percorso.file_stem().and_then(|s| s.to_str()) {
+                    sessione.bozza_modello.nome = stem.to_string();
+                }
+                sessione.bozza_modello.file_origine = Some(percorso);
+            } else if !sessione.allegati_chat.contains(&percorso) {
                 sessione.allegati_chat.push(percorso);
             }
         }
-        // Durante i lavori in corso (chat, build, analisi) i tempi mostrati avanzano anche senza eventi.
-        if sessione.avanzamento.is_some() || sessione.in_corso.is_some() {
+        // Preview 3D animata a 60 FPS nella vista Asset 3D; altrimenti aggiornamento cronometri a 400ms.
+        let anteprima_attiva = sessione.selezione == Selezione::Asset
+            && sessione.anteprima.as_ref().map(|a| a.in_riproduzione).unwrap_or(false);
+        if anteprima_attiva {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if sessione.avanzamento.is_some() || sessione.in_corso.is_some() || sessione.kimodo_attivo.is_some() {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
 
@@ -804,16 +922,26 @@ impl App {
             .frame(pannello.inner_margin(Margin::symmetric(6, 6)))
             .show(ui, |ui| albero::striscia(ui, &tema, sessione, &mut azioni));
 
-        egui::Panel::left("albero").default_size(250.0).size_range(190.0..=420.0).frame(pannello.inner_margin(Margin::symmetric(0, 6))).show(
-            ui,
-            |ui| {
+        egui::Panel::left("albero")
+            .default_size(260.0)
+            .size_range(200.0..=440.0)
+            .frame(pannello.inner_margin(Margin::symmetric(0, 6)))
+            .show(ui, |ui| {
+                let selezione_corrente = sessione.selezione.clone();
                 egui::Panel::bottom("legenda")
                     .resizable(false)
                     .frame(egui::Frame::new().inner_margin(Margin::symmetric(4, 6)))
-                    .show(ui, |ui| albero::legenda(ui, &tema));
-                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| albero::albero(ui, &tema, sessione, &mut azioni));
-            },
-        );
+                    .show(ui, |ui| match selezione_corrente {
+                        Selezione::Asset => albero::legenda_asset(ui, &tema),
+                        Selezione::Build => albero::legenda_codice(ui, &tema),
+                        _ => albero::legenda(ui, &tema),
+                    });
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| match selezione_corrente {
+                    Selezione::Asset => albero::albero_asset(ui, &tema, sessione, &mut azioni),
+                    Selezione::Build => albero::albero_codice(ui, &tema, sessione, &mut azioni),
+                    _ => albero::albero(ui, &tema, sessione, &mut azioni),
+                });
+            });
 
         egui::Panel::right("chat")
             .default_size(350.0)
@@ -831,6 +959,7 @@ impl App {
             Selezione::Roadmap => roadmap::vista(ui, &tema, sessione, &mut azioni),
             Selezione::Mappa => mappa::mappa(ui, &tema, sessione, &mut azioni),
             Selezione::Valori => mappa::valori(ui, &tema, sessione, &mut azioni),
+            Selezione::Asset => asset::vista(ui, &tema, sessione, &mut azioni),
             Selezione::Build => codice::vista(ui, &tema, sessione, &mut azioni),
             Selezione::Pagina(_) | Selezione::Nuova(_) => pagina::pagina(ui, &tema, sessione, &mut azioni),
         });

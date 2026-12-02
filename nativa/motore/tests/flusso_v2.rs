@@ -242,3 +242,144 @@ fn importa_codice_generico_nella_stessa_cartella_non_inquina_fotografia() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn importa_modello_3d_copia_file_estrae_metadati_glb_e_aggiorna_catalogo() {
+    use pagine_motore::asset::{elimina_asset, importa_modello_3d, leggi_catalogo, TipoAsset};
+
+    let radice = progetto_temporaneo("asset3d");
+    let glb_src = radice.join("sorgente_eroe.glb");
+
+    // Costruisce un file GLB v2 minimo ma perfettamente valido (header + JSON chunk)
+    let json = r#"{"asset":{"version":"2.0"},"meshes":[{}],"materials":[{}],"skins":[{"joints":[0,1,2,3,4]}],"animations":[{}]}"#;
+    let mut json_bytes = json.as_bytes().to_vec();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total_len = (12 + 8 + json_bytes.len()) as u32;
+    let mut glb = Vec::new();
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&total_len.to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json_bytes);
+    fs::write(&glb_src, &glb).unwrap();
+
+    let voce = importa_modello_3d(
+        &radice,
+        &glb_src,
+        Some("Giocatore Capitano"),
+        Some("giocatore/movimento"),
+        "Scala 1.0, rivolto verso +Z",
+    )
+    .expect("importa modello 3D");
+
+    assert_eq!(voce.id, "giocatore_capitano");
+    assert_eq!(voce.tipo, TipoAsset::Modello3d);
+    assert_eq!(voce.percorso, "content/models/giocatore_capitano.glb");
+    assert!(voce.info_3d.contains("GLB"));
+    assert!(voce.info_3d.contains("1 mesh"));
+    assert!(voce.info_3d.contains("scheletro (5 ossa)"));
+    assert!(voce.info_3d.contains("1 animazione"));
+    assert!(radice.join("build/content/models/giocatore_capitano.glb").is_file());
+
+    let cat = leggi_catalogo(&radice).unwrap();
+    assert_eq!(cat.modelli().len(), 1);
+    assert!(cat.come_contesto_prompt().contains("content/models/giocatore_capitano.glb"));
+
+    elimina_asset(&radice, "giocatore_capitano").unwrap();
+    assert!(leggi_catalogo(&radice).unwrap().voci.is_empty());
+    assert!(!radice.join("build/content/models/giocatore_capitano.glb").exists());
+
+    let _ = fs::remove_dir_all(&radice);
+}
+
+#[test]
+fn kimodo_argomenti_vulkan_e_rocm_e_rilevamento() {
+    use pagine_motore::asset::{argomenti_kimodo_ps1, rileva_kimodo, RichiestaKimodo, TipoKimodo};
+    use pagine_motore::progetto::ConfigKimodo;
+
+    let finta_kimodo = std::env::temp_dir().join(format!("pagine-kimodo-mock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&finta_kimodo);
+    fs::create_dir_all(finta_kimodo.join("build-win")).unwrap();
+    fs::write(finta_kimodo.join("build-win/kmd-generate.exe"), b"").unwrap();
+    fs::write(finta_kimodo.join("gen.ps1"), "").unwrap();
+
+    let cfg = Config {
+        kimodo: Some(ConfigKimodo {
+            radice: Some(finta_kimodo.to_string_lossy().into_owned()),
+            backend: Some("vulkan".to_string()),
+            passi: Some(40),
+            esporta_fbx: true,
+        }),
+        ..Default::default()
+    };
+    let stato = rileva_kimodo(&cfg);
+    assert!(stato.trovato);
+    assert_eq!(stato.tipo, Some(TipoKimodo::KimodoCppVulkan));
+
+    let req = RichiestaKimodo {
+        nome: "tuffo_salvataggio".to_string(),
+        prompt: "A volleyball player dives forward to save the ball".to_string(),
+        durata_secondi: 3.5,
+        passi: 40,
+        seme: 77,
+        backend: "vulkan".to_string(),
+        esporta_fbx: true,
+        modello_asset: Some("giocatore_capitano".to_string()),
+        pagina: Some("giocatore/movimento".to_string()),
+        note: String::new(),
+    };
+    let args_vk = argomenti_kimodo_ps1(TipoKimodo::KimodoCppVulkan, &finta_kimodo, "tuffo_salvataggio", &req);
+    assert!(args_vk.contains(&"-Seconds".to_string()));
+    assert!(args_vk.contains(&"3.50".to_string()));
+    assert!(args_vk.contains(&"-Steps".to_string()));
+    assert!(args_vk.contains(&"40".to_string()));
+    assert!(args_vk.contains(&"-Fbx".to_string()));
+    assert!(!args_vk.contains(&"-Cpu".to_string()));
+
+    let args_rocm = argomenti_kimodo_ps1(TipoKimodo::KimodoPythonRocm, &finta_kimodo, "tuffo_salvataggio", &req);
+    assert!(args_rocm.contains(&"-Duration".to_string()));
+
+    let _ = fs::remove_dir_all(&finta_kimodo);
+}
+
+#[test]
+fn bvh_analizza_scheletro_kimodo_e_calcola_posizioni_3d() {
+    use pagine_motore::bvh::analizza_bvh;
+
+    let campione = r#"HIERARCHY
+ROOT Hips
+{
+    OFFSET 0.0 0.0 0.0
+    CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+    JOINT Spine1
+    {
+        OFFSET 0.0 50.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT Head
+        {
+            OFFSET 0.0 120.0 0.0
+            CHANNELS 3 Zrotation Xrotation Yrotation
+            End Site
+            {
+                OFFSET 0.0 10.0 0.0
+            }
+        }
+    }
+}
+MOTION
+Frames: 2
+Frame Time: 0.033333
+0.0 90.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+0.0 140.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+"#;
+    let anim = analizza_bvh(campione).expect("parse bvh");
+    assert_eq!(anim.num_fotogrammi(), 2);
+    assert!((anim.scala - 0.01).abs() < 1e-5);
+    let p0 = anim.posizioni_mondo(0);
+    let p1 = anim.posizioni_mondo(1);
+    // Nel secondo frame il personaggio è salito di 50 cm = 0.50 m
+    assert!(((p1[0][1] - p0[0][1]) - 0.5).abs() < 1e-3);
+}
