@@ -1,0 +1,6 @@
+{
+  "nome": "Esempio su Ferro: pugnale e veleno",
+  "motore": "ferro",
+  "ferro": { "radice": "D:/claude/ferro", "gioco": "pugnale_e_veleno" },
+  "agente": { "tipo": "claude", "modello": "sonnet" }
+}

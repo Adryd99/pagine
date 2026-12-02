@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["motore", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Adryd99/pagine"
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+
+# L'app deve restare reattiva anche in debug: si ottimizzano le dipendenze.
+[profile.dev.package."*"]
+opt-level = 2

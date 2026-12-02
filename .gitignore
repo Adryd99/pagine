@@ -1,0 +1,9 @@
+node_modules/
+.pagine/
+target/
+
+# Il primo motore, in Node, e la prima interfaccia web: superati dall'app nativa.
+/src/
+/test/
+/ui/
+/package.json

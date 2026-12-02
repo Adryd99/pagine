@@ -1,0 +1,823 @@
+//! Gli agenti che fanno il lavoro. Tutti offrono le stesse quattro azioni:
+//!
+//! - `capisci`: legge una pagina e dice cosa ha capito
+//! - `scrivi`: scrive il codice nella cartella di build
+//! - `controlla`: scrive i controlli nella cartella di build
+//! - `archivia`: decide in quale pagina va un messaggio della chat
+//!
+//! `claude` usa Claude Code. `finto` non usa nessuna AI: serve ai test e a provare l'app.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use crate::blocco::{Parti, Riepilogo};
+use crate::chat::VoceChat;
+use crate::profili::Profilo;
+use crate::progetto::{slug, Config, ConfigAgente, Pagina, Progetto, Relazione, ValoreProposto, Valori};
+use crate::{prompt, Errore, Esito};
+
+/// Il tempo massimo per una chiamata all'agente. Rispondere in chat o riassumere una pagina è breve.
+/// Scrivere codice no: l'agente legge l'engine e lo compila, e la prima volta la sola compilazione
+/// può durare molti minuti. Il limite serve solo a non restare appesi per sempre: per fermarsi prima c'è «Interrompi».
+pub fn attesa_per(lavoro: TipoLavoro) -> Duration {
+    match lavoro {
+        TipoLavoro::Chat | TipoLavoro::Riepilogo => Duration::from_secs(10 * 60),
+        TipoLavoro::Coordinatore => Duration::from_secs(30 * 60),
+        TipoLavoro::Codice | TipoLavoro::Controlli => Duration::from_secs(60 * 60),
+    }
+}
+
+// ---------------------------------------------------------------- richieste e risposte
+
+pub struct RichiestaCapisci<'a> {
+    pub pagina: &'a Pagina,
+    /// La chiave sotto cui stanno i cursori della pagina.
+    pub chiave: &'a str,
+    pub relazioni: Vec<&'a Relazione>,
+    pub valori_esistenti: &'a Valori,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct RispostaCapisci {
+    #[serde(default)]
+    pub punti: Vec<String>,
+    #[serde(default)]
+    pub valori: Vec<ValoreProposto>,
+    #[serde(default)]
+    pub domande: Vec<String>,
+    #[serde(default)]
+    pub parti: Parti,
+}
+
+/// Tutto ciò che serve a un agente per lavorare su una pagina nella cartella di build.
+pub struct RichiestaLavoro<'a> {
+    pub pagina: &'a Pagina,
+    pub riepilogo: &'a Riepilogo,
+    pub relazioni: Vec<&'a Relazione>,
+    pub valori: &'a Valori,
+    pub profilo: &'a dyn Profilo,
+    pub config: &'a Config,
+    pub modulo: &'a str,
+    pub dir_build: &'a Path,
+    pub file_suoi: Vec<String>,
+    pub file_altrui: Vec<String>,
+    pub file_controllo: &'a str,
+    pub tentativo: u32,
+    pub errore_precedente: &'a str,
+    /// La guida comune scritta dal coordinatore; vuota se non c'è.
+    pub guida: &'a str,
+}
+
+/// Una pagina che ha già il suo codice: serve al coordinatore per non contraddire ciò che esiste.
+pub struct PaginaCostruita {
+    pub id: String,
+    pub modulo: String,
+    pub file: Vec<String>,
+}
+
+/// Ciò che serve al coordinatore: tutto il progetto, e ciò che è già stato costruito.
+pub struct RichiestaCoordina<'a> {
+    pub progetto: &'a Progetto,
+    pub valori: &'a Valori,
+    pub profilo: &'a dyn Profilo,
+    pub config: &'a Config,
+    pub dir_build: &'a Path,
+    /// La guida scritta la volta prima, se c'è: va tenuta stabile dove il progetto non è cambiato.
+    pub precedente: Option<&'a str>,
+    pub costruite: Vec<PaginaCostruita>,
+}
+
+pub struct RichiestaArchivia<'a> {
+    pub messaggio: &'a str,
+    pub progetto: &'a Progetto,
+    /// Gli ultimi scambi della chat, dal più vecchio al più recente: servono a capire
+    /// messaggi come «fallo più veloce» o una risposta breve a una domanda.
+    pub storia: &'a [VoceChat],
+    /// La pagina che la persona ha aperta mentre scrive, se c'è.
+    pub pagina_aperta: Option<&'a str>,
+    /// I file allegati al messaggio, già copiati dentro il progetto.
+    pub allegati: &'a [PathBuf],
+    /// Ciò che serve per rispondere, oltre al testo delle pagine: stato, build, codice.
+    pub contesto: ContestoChat,
+}
+
+/// Ciò che il motore sa di una pagina e che serve per parlarne: a che punto è e dov'è il suo codice.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchedaPagina {
+    /// Lo stato a parole, con il motivo quando c'è.
+    pub stato: String,
+    pub modulo: Option<String>,
+    /// I file di codice della pagina, dentro la cartella del codice.
+    pub file: Vec<String>,
+    pub controllo: Option<String>,
+    /// Il riepilogo «ho capito che», se vale ancora.
+    pub punti: Vec<String>,
+    pub domande: Vec<String>,
+    /// L'ultimo errore dei controlli, se la build non è riuscita.
+    pub errore: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContestoChat {
+    /// La cartella del codice, se esiste: l'agente può leggerla.
+    pub dir_build: Option<PathBuf>,
+    /// Altre cartelle che può leggere, per esempio l'engine.
+    pub cartelle_extra: Vec<PathBuf>,
+    /// Nella chat di una pagina: la scheda di quella pagina.
+    pub scheda: Option<SchedaPagina>,
+    /// Nella chat del coordinatore: lo stato di ogni pagina.
+    pub stati: Vec<(String, String)>,
+    pub guida: Option<String>,
+    /// La domanda arriva dal coordinatore, per conto della persona: si risponde soltanto.
+    pub girata: bool,
+}
+
+/// Una domanda che il coordinatore gira alla pagina responsabile.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct Inoltro {
+    #[serde(default)]
+    pub pagina: String,
+    #[serde(default)]
+    pub domanda: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ModificaProposta {
+    #[serde(default)]
+    pub pagina: String,
+    #[serde(default)]
+    pub testo: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct RispostaArchivia {
+    #[serde(default)]
+    pub risposta: String,
+    #[serde(default)]
+    pub modifiche: Vec<ModificaProposta>,
+    #[serde(default)]
+    pub domande: Vec<String>,
+    /// Solo il coordinatore: le domande da girare alle pagine responsabili.
+    #[serde(default)]
+    pub inoltra: Vec<Inoltro>,
+}
+
+/// Il modo per fermare un lavoro lungo dall'esterno: chi lavora lo guarda spesso,
+/// e si ferma appena vede che è stato chiesto.
+#[derive(Debug, Clone, Default)]
+pub struct Interruttore(Arc<AtomicBool>);
+
+impl Interruttore {
+    pub fn nuovo() -> Self {
+        Self::default()
+    }
+
+    /// Chiede di fermarsi.
+    pub fn interrompi(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn richiesto(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub const MESSAGGIO_INTERROTTO: &str = "Interrotto.";
+
+pub trait Agente: Send {
+    fn nome(&self) -> String;
+    /// Dà all'agente l'interruttore da guardare mentre lavora. Chi non sa fermarsi lo ignora.
+    fn imposta_interruttore(&mut self, _interruttore: Interruttore) {}
+    fn capisci(&mut self, richiesta: &RichiestaCapisci) -> Esito<RispostaCapisci>;
+    /// Legge tutto il progetto e restituisce la guida comune, come testo.
+    fn coordina(&mut self, richiesta: &RichiestaCoordina) -> Esito<String>;
+    fn scrivi(&mut self, richiesta: &RichiestaLavoro) -> Esito<()>;
+    fn controlla(&mut self, richiesta: &RichiestaLavoro) -> Esito<()>;
+    fn archivia(&mut self, richiesta: &RichiestaArchivia) -> Esito<RispostaArchivia>;
+}
+
+// ---------------------------------------------------------------- processi
+
+pub struct Uscita {
+    pub codice: i32,
+    pub uscita: String,
+    pub errori: String,
+}
+
+/// Su Windows molti comandi sono file `.cmd` o `.exe`: si cerca quello giusto nel PATH.
+fn trova_programma(nome: &str) -> PathBuf {
+    let diretto = Path::new(nome);
+    if diretto.components().count() > 1 || !cfg!(windows) {
+        return diretto.to_path_buf();
+    }
+    let estensioni = ["exe", "cmd", "bat"];
+    if let Some(percorsi) = std::env::var_os("PATH") {
+        for cartella in std::env::split_paths(&percorsi) {
+            for est in estensioni {
+                let candidato = cartella.join(format!("{nome}.{est}"));
+                if candidato.is_file() {
+                    return candidato;
+                }
+            }
+        }
+    }
+    diretto.to_path_buf()
+}
+
+/// Ferma un processo e tutti quelli che ha avviato. Su Windows un comando `.cmd` avvia
+/// altri processi: chiudere solo il primo lascerebbe il lavoro vero in esecuzione.
+fn termina(figlio: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &figlio.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    let _ = figlio.kill();
+    let _ = figlio.wait();
+}
+
+/// Lancia un programma, gli passa un testo in ingresso e aspetta che finisca, entro un tempo massimo.
+pub fn esegui(programma: &str, argomenti: &[String], cartella: Option<&Path>, ingresso: &str, attesa: Duration) -> Uscita {
+    esegui_interrompibile(programma, argomenti, cartella, ingresso, attesa, None)
+}
+
+/// Come [`esegui`], ma si ferma anche quando l'interruttore lo chiede.
+pub fn esegui_interrompibile(
+    programma: &str,
+    argomenti: &[String],
+    cartella: Option<&Path>,
+    ingresso: &str,
+    attesa: Duration,
+    interruttore: Option<&Interruttore>,
+) -> Uscita {
+    let mut comando = Command::new(trova_programma(programma));
+    comando.args(argomenti).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(c) = cartella {
+        comando.current_dir(c);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Nessuna finestra nera che lampeggia quando l'app lancia un comando.
+        comando.creation_flags(0x0800_0000);
+    }
+
+    let mut figlio = match comando.spawn() {
+        Ok(f) => f,
+        Err(e) => {
+            return Uscita { codice: 1, uscita: String::new(), errori: format!("Non riesco ad avviare \"{programma}\": {e}") }
+        }
+    };
+
+    let testo = ingresso.to_string();
+    let scrittore = figlio.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(testo.as_bytes());
+        })
+    });
+    let lettore = |flusso: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut dati = Vec::new();
+            if let Some(mut f) = flusso {
+                let _ = f.read_to_end(&mut dati);
+            }
+            String::from_utf8_lossy(&dati).into_owned()
+        })
+    };
+    let fuori = lettore(figlio.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let errori = lettore(figlio.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+
+    let inizio = Instant::now();
+    let mut scaduto = false;
+    let mut interrotto = false;
+    let codice = loop {
+        match figlio.try_wait() {
+            Ok(Some(stato)) => break stato.code().unwrap_or(1),
+            Ok(None) if interruttore.map(|i| i.richiesto()).unwrap_or(false) => {
+                interrotto = true;
+                termina(&mut figlio);
+                break 1;
+            }
+            Ok(None) if inizio.elapsed() > attesa => {
+                scaduto = true;
+                termina(&mut figlio);
+                break 1;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => break 1,
+        }
+    };
+    if let Some(s) = scrittore {
+        let _ = s.join();
+    }
+    let uscita = fuori.join().unwrap_or_default();
+    let mut errori = errori.join().unwrap_or_default();
+    if scaduto {
+        errori.push_str("\nTempo scaduto.");
+    }
+    if interrotto {
+        errori.push_str(&format!("\n{MESSAGGIO_INTERROTTO}"));
+    }
+    Uscita { codice, uscita, errori }
+}
+
+/// Estrae il primo oggetto JSON da una risposta di testo.
+pub fn estrai_json<T: for<'de> Deserialize<'de>>(testo: &str) -> Esito<T> {
+    let (Some(inizio), Some(fine)) = (testo.find('{'), testo.rfind('}')) else {
+        return Err(Errore::nuovo("La risposta dell'agente non contiene un oggetto JSON."));
+    };
+    if fine <= inizio {
+        return Err(Errore::nuovo("La risposta dell'agente non contiene un oggetto JSON."));
+    }
+    serde_json::from_str(&testo[inizio..=fine])
+        .map_err(|e| Errore(format!("La risposta dell'agente non è nel formato atteso: {e}")))
+}
+
+// ---------------------------------------------------------------- Claude Code
+
+/// I tipi di lavoro che un agente fa. Ognuno può avere un modello e un impegno suoi:
+/// archiviare un messaggio è semplice, scrivere codice no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TipoLavoro {
+    Chat,
+    Riepilogo,
+    Coordinatore,
+    Codice,
+    Controlli,
+}
+
+impl TipoLavoro {
+    pub const TUTTI: [TipoLavoro; 5] =
+        [TipoLavoro::Chat, TipoLavoro::Riepilogo, TipoLavoro::Coordinatore, TipoLavoro::Codice, TipoLavoro::Controlli];
+
+    /// Il nome usato in `progetto.json`.
+    pub fn chiave(self) -> &'static str {
+        match self {
+            TipoLavoro::Chat => "chat",
+            TipoLavoro::Riepilogo => "riepilogo",
+            TipoLavoro::Coordinatore => "coordinatore",
+            TipoLavoro::Codice => "codice",
+            TipoLavoro::Controlli => "controlli",
+        }
+    }
+
+    pub fn nome(self) -> &'static str {
+        match self {
+            TipoLavoro::Chat => "Chat",
+            TipoLavoro::Riepilogo => "Riepilogo «ho capito che»",
+            TipoLavoro::Coordinatore => "Coordinatore (guida comune)",
+            TipoLavoro::Codice => "Scrittura del codice",
+            TipoLavoro::Controlli => "Scrittura dei controlli",
+        }
+    }
+}
+
+/// I livelli di impegno che Claude Code accetta, dal più leggero al più profondo.
+pub const IMPEGNI: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn pieno(valore: &Option<String>) -> Option<String> {
+    valore.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Modello e impegno per un tipo di lavoro: prima la scelta di quel lavoro, poi quella generale.
+/// `None` vuol dire: decide Claude Code.
+pub fn scelta_per(agente: &ConfigAgente, lavoro: TipoLavoro) -> (Option<String>, Option<String>) {
+    let sua = agente.lavori.get(lavoro.chiave());
+    let modello = sua.and_then(|s| pieno(&s.modello)).or_else(|| pieno(&agente.modello));
+    let impegno = sua.and_then(|s| pieno(&s.impegno)).or_else(|| pieno(&agente.impegno));
+    (modello, impegno)
+}
+
+/// Gli argomenti per Claude Code che scelgono modello e impegno di un lavoro.
+/// `modello_forzato` (dalla riga di comando) vince su tutto.
+pub fn argomenti_modello(agente: &ConfigAgente, lavoro: TipoLavoro, modello_forzato: Option<&str>) -> Esito<Vec<String>> {
+    let (modello, impegno) = scelta_per(agente, lavoro);
+    let mut argomenti = Vec::new();
+    if let Some(m) = modello_forzato.map(str::to_string).or(modello) {
+        argomenti.push("--model".to_string());
+        argomenti.push(m);
+    }
+    if let Some(i) = impegno {
+        if !IMPEGNI.contains(&i.as_str()) {
+            return Err(Errore(format!(
+                "Livello di impegno sconosciuto: \"{i}\". Quelli validi sono: {}.",
+                IMPEGNI.join(", ")
+            )));
+        }
+        argomenti.push("--effort".to_string());
+        argomenti.push(i);
+    }
+    Ok(argomenti)
+}
+
+pub struct ClaudeAgente {
+    comando: String,
+    config: ConfigAgente,
+    modello_forzato: Option<String>,
+    interruttore: Option<Interruttore>,
+}
+
+/// Gli strumenti concessi a un agente che lavora nella cartella di build.
+/// Di base può solo leggere e scrivere file lì dentro. Un profilo può aggiungere
+/// cartelle da leggere e alcuni comandi precisi (per esempio `cargo check`).
+pub fn argomenti_di_lavoro(profilo: &dyn Profilo, config: &Config) -> Esito<Vec<String>> {
+    let extra = profilo.permessi_agente(config)?;
+    let strumenti = if extra.comandi.is_empty() { "Read,Write,Edit,Glob,Grep" } else { "Read,Write,Edit,Glob,Grep,Bash" };
+    let mut argomenti: Vec<String> =
+        vec!["--tools".into(), strumenti.into(), "--permission-mode".into(), "acceptEdits".into()];
+    for cartella in &extra.cartelle_extra {
+        argomenti.push("--add-dir".into());
+        argomenti.push(cartella.to_string_lossy().into_owned());
+    }
+    if !extra.comandi.is_empty() {
+        argomenti.push("--allowedTools".into());
+        argomenti.extend(extra.comandi.iter().cloned());
+    }
+    Ok(argomenti)
+}
+
+impl ClaudeAgente {
+    fn chiama(&self, lavoro: TipoLavoro, argomenti: &[String], testo: &str, cartella: &Path) -> Esito<String> {
+        let mut tutti: Vec<String> =
+            vec!["-p".into(), "--output-format".into(), "text".into(), "--no-session-persistence".into()];
+        tutti.extend(argomenti_modello(&self.config, lavoro, self.modello_forzato.as_deref())?);
+        tutti.extend(argomenti.iter().cloned());
+        let r = esegui_interrompibile(&self.comando, &tutti, Some(cartella), testo, attesa_per(lavoro), self.interruttore.as_ref());
+        if r.errori.ends_with("Tempo scaduto.") {
+            return Err(Errore(format!(
+                "L'agente non ha finito entro {} minuti, e l'ho fermato. Riprova: il lavoro già fatto dall'engine (compilazione) resta, quindi la seconda volta è più veloce.",
+                attesa_per(lavoro).as_secs() / 60
+            )));
+        }
+        if self.interruttore.as_ref().map(|i| i.richiesto()).unwrap_or(false) {
+            return Err(Errore::nuovo(MESSAGGIO_INTERROTTO));
+        }
+        let insieme = format!("{}{}", r.uscita, r.errori);
+        if insieme.contains("Failed to authenticate") || insieme.contains("Invalid API key") {
+            return Err(Errore::nuovo(
+                "Claude Code non ha effettuato il login. Apri un terminale, avvia \"claude\", fai il login e riprova.",
+            ));
+        }
+        if r.codice != 0 {
+            let messaggio = if r.errori.trim().is_empty() { r.uscita.trim() } else { r.errori.trim() };
+            let breve: String = messaggio.chars().take(500).collect();
+            return Err(Errore(format!("Claude Code si è fermato con un errore: {breve}")));
+        }
+        Ok(r.uscita)
+    }
+
+    /// Una domanda a cui l'agente deve solo rispondere: lavora in una cartella vuota.
+    /// `cartelle` sono le cartelle in più che l'agente può leggere, per esempio quella degli allegati.
+    fn chiedi(&self, lavoro: TipoLavoro, testo: &str, cartelle: &[PathBuf]) -> Esito<String> {
+        self.chiedi_in(lavoro, testo, cartelle, None)
+    }
+
+    /// Come [`Self::chiedi`], ma se c'è una cartella di lavoro l'agente parte da lì e può cercarci dentro:
+    /// serve a chi deve parlare del codice. Può solo leggere.
+    fn chiedi_in(&self, lavoro: TipoLavoro, testo: &str, cartelle: &[PathBuf], lavoro_in: Option<&Path>) -> Esito<String> {
+        let vuota = std::env::temp_dir().join(format!("pagine-{}-{}", std::process::id(), ora_in_millisecondi()));
+        fs::create_dir_all(&vuota)?;
+        let strumenti = if lavoro_in.is_some() { "Read,Glob,Grep" } else { "Read" };
+        let mut argomenti: Vec<String> = vec!["--tools".into(), strumenti.into()];
+        for cartella in cartelle {
+            argomenti.push("--add-dir".into());
+            argomenti.push(cartella.to_string_lossy().into_owned());
+        }
+        let esito = self.chiama(lavoro, &argomenti, testo, lavoro_in.unwrap_or(&vuota));
+        let _ = fs::remove_dir_all(&vuota);
+        esito
+    }
+}
+
+fn ora_in_millisecondi() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+impl Agente for ClaudeAgente {
+    fn imposta_interruttore(&mut self, interruttore: Interruttore) {
+        self.interruttore = Some(interruttore);
+    }
+
+    fn nome(&self) -> String {
+        match self.modello_forzato.clone().or_else(|| pieno(&self.config.modello)) {
+            Some(m) => format!("claude ({m})"),
+            None => "claude".to_string(),
+        }
+    }
+
+    fn capisci(&mut self, richiesta: &RichiestaCapisci) -> Esito<RispostaCapisci> {
+        estrai_json(&self.chiedi(TipoLavoro::Riepilogo, &prompt::capisci(richiesta), &[])?)
+    }
+
+    fn coordina(&mut self, r: &RichiestaCoordina) -> Esito<String> {
+        // Il coordinatore legge soltanto: il codice già scritto e, se il profilo lo concede, l'engine.
+        fs::create_dir_all(r.dir_build)?;
+        let mut argomenti: Vec<String> = vec!["--tools".into(), "Read,Glob,Grep".into()];
+        for cartella in &r.profilo.permessi_agente(r.config)?.cartelle_extra {
+            argomenti.push("--add-dir".into());
+            argomenti.push(cartella.to_string_lossy().into_owned());
+        }
+        let testo = self.chiama(TipoLavoro::Coordinatore, &argomenti, &prompt::coordina(r)?, r.dir_build)?;
+        if testo.trim().is_empty() {
+            return Err(Errore::nuovo("Il coordinatore non ha scritto nessuna guida."));
+        }
+        Ok(testo.trim().to_string())
+    }
+
+    fn scrivi(&mut self, r: &RichiestaLavoro) -> Esito<()> {
+        self.chiama(TipoLavoro::Codice, &argomenti_di_lavoro(r.profilo, r.config)?, &prompt::scrivi(r)?, r.dir_build).map(|_| ())
+    }
+
+    fn controlla(&mut self, r: &RichiestaLavoro) -> Esito<()> {
+        self.chiama(TipoLavoro::Controlli, &argomenti_di_lavoro(r.profilo, r.config)?, &prompt::controlla(r)?, r.dir_build)
+            .map(|_| ())
+    }
+
+    fn archivia(&mut self, richiesta: &RichiestaArchivia) -> Esito<RispostaArchivia> {
+        // L'agente deve poter aprire gli allegati: gli si concede la loro cartella.
+        let mut cartelle: Vec<PathBuf> = Vec::new();
+        for allegato in richiesta.allegati {
+            if let Some(cartella) = allegato.parent() {
+                if !cartelle.iter().any(|c| c == cartella) {
+                    cartelle.push(cartella.to_path_buf());
+                }
+            }
+        }
+        for cartella in &richiesta.contesto.cartelle_extra {
+            if !cartelle.contains(cartella) {
+                cartelle.push(cartella.clone());
+            }
+        }
+        let codice = richiesta.contesto.dir_build.as_deref();
+        estrai_json(&self.chiedi_in(TipoLavoro::Chat, &prompt::archivia(richiesta), &cartelle, codice)?)
+    }
+}
+
+// ---------------------------------------------------------------- agente finto
+
+/// Le chiamate ricevute dall'agente finto: i test le guardano per sapere cosa è stato ricostruito.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Chiamate {
+    pub capisci: Vec<String>,
+    pub scrivi: Vec<String>,
+    pub controlla: Vec<String>,
+    /// Quante volte è stato chiamato il coordinatore.
+    pub coordina: u32,
+    /// La guida ricevuta a ogni scrittura di codice.
+    pub guide: Vec<String>,
+}
+
+/// Agente senza AI, prevedibile. Serve a provare il motore: cosa si ricostruisce,
+/// cosa viene protetto, cosa succede quando i controlli non passano.
+///
+/// Nel testo di una pagina riconosce tre righe speciali:
+/// - `valore <chiave> <numero>` propone un cursore
+/// - `?? <domanda>` fa una domanda
+/// - `FALLISCE` fa scrivere un controllo che non passa mai
+///
+/// In chat archivia le righe scritte come `dominio/pagina: testo`. Una riga senza indirizzo
+/// va nella pagina aperta; se non ce n'è una, nell'ultima pagina toccata dalla conversazione;
+/// se manca anche quella, negli appunti.
+#[derive(Default)]
+pub struct FintoAgente {
+    pub chiamate: Arc<Mutex<Chiamate>>,
+    /// Se impostato a (pagina, file): mentre scrive quella pagina rovina anche quel file.
+    pub sabota: Option<(String, String)>,
+    /// Se impostato a (pagina, guasto): dopo aver scritto il codice di quella pagina, qualcosa va storto.
+    pub guasto: Option<(String, Guasto)>,
+    /// L'interruttore che l'agente guarda mentre lavora: lo imposta la build.
+    pub interruttore: Option<Interruttore>,
+}
+
+/// Cosa può andare storto, a comando, all'agente finto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guasto {
+    /// Qualcuno chiede di interrompere la build proprio in quel momento.
+    Interruzione,
+    /// L'agente si ferma con un errore.
+    Errore,
+}
+
+impl FintoAgente {
+    pub fn nuovo() -> Self {
+        Self::default()
+    }
+
+    /// Con la variabile `PAGINE_FINTO_PAUSA_MS` l'agente finto aspetta un poco a ogni azione,
+    /// come farebbe un modello vero: serve a vedere l'avanzamento della build.
+    /// La pausa si può interrompere: l'agente finto guarda l'interruttore come farebbe quello vero.
+    fn pausa(&self) -> Esito<()> {
+        let fermato = || self.interruttore.as_ref().map(|i| i.richiesto()).unwrap_or(false);
+        let ms = std::env::var("PAGINE_FINTO_PAUSA_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let fine = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < fine && !fermato() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if fermato() {
+            return Err(Errore::nuovo(MESSAGGIO_INTERROTTO));
+        }
+        Ok(())
+    }
+
+    fn annota(&self, azione: impl FnOnce(&mut Chiamate)) {
+        if let Ok(mut c) = self.chiamate.lock() {
+            azione(&mut c);
+        }
+    }
+}
+
+impl Agente for FintoAgente {
+    fn imposta_interruttore(&mut self, interruttore: Interruttore) {
+        self.interruttore = Some(interruttore);
+    }
+
+    fn nome(&self) -> String {
+        "finto".to_string()
+    }
+
+    fn capisci(&mut self, r: &RichiestaCapisci) -> Esito<RispostaCapisci> {
+        self.annota(|c| c.capisci.push(r.pagina.id.clone()));
+        self.pausa()?;
+        let mut risposta = RispostaCapisci::default();
+        for riga in r.pagina.testo.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let parole: Vec<&str> = riga.split_whitespace().collect();
+            if parole.len() == 3 && parole[0] == "valore" {
+                if let Ok(numero) = parole[2].parse::<f64>() {
+                    risposta.valori.push(ValoreProposto {
+                        chiave: parole[1].to_string(),
+                        etichetta: parole[1].to_string(),
+                        valore: Some(numero),
+                        da: riga.to_string(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            }
+            if riga == crate::chat::TITOLO_CHIARIMENTI {
+                continue;
+            }
+            if let Some(domanda) = riga.strip_prefix("??") {
+                // Una domanda che ha già la sua risposta tra i chiarimenti non viene rifatta.
+                let domanda = domanda.trim();
+                let risolta = r.pagina.testo.lines().any(|l| l.trim().starts_with(&format!("- {domanda} ")));
+                if !risolta {
+                    risposta.domande.push(domanda.to_string());
+                }
+            } else {
+                risposta.punti.push(riga.to_string());
+            }
+        }
+        Ok(risposta)
+    }
+
+    fn coordina(&mut self, r: &RichiestaCoordina) -> Esito<String> {
+        self.annota(|c| c.coordina += 1);
+        self.pausa()?;
+        let mut testo = String::from("Guida finta.");
+        for p in &r.progetto.pagine {
+            testo.push_str(&format!("\n- {}{}", p.id, if p.documento { " (documento)" } else { "" }));
+        }
+        Ok(testo)
+    }
+
+    fn scrivi(&mut self, r: &RichiestaLavoro) -> Esito<()> {
+        self.annota(|c| c.scrivi.push(r.pagina.id.clone()));
+        self.annota(|c| c.guide.push(r.guida.to_string()));
+        self.pausa()?;
+        fs::create_dir_all(r.dir_build)?;
+        fs::write(
+            r.dir_build.join(format!("{}.txt", slug(&r.pagina.id))),
+            format!("pagina: {}\ntentativo: {}\n\n{}\n", r.pagina.id, r.tentativo, r.pagina.testo),
+        )?;
+        if let Some((quando, file)) = &self.sabota {
+            if quando == &r.pagina.id {
+                fs::write(r.dir_build.join(file), "rovinato da un altro agente\n")?;
+            }
+        }
+        if let Some((quando, guasto)) = &self.guasto {
+            if quando == &r.pagina.id {
+                return match guasto {
+                    Guasto::Interruzione => {
+                        if let Some(i) = &self.interruttore {
+                            i.interrompi();
+                        }
+                        Err(Errore::nuovo(MESSAGGIO_INTERROTTO))
+                    }
+                    Guasto::Errore => Err(Errore::nuovo("L'agente finto si è guastato, come richiesto.")),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn controlla(&mut self, r: &RichiestaLavoro) -> Esito<()> {
+        self.annota(|c| c.controlla.push(r.pagina.id.clone()));
+        self.pausa()?;
+        let file = r.dir_build.join(r.file_controllo);
+        if let Some(cartella) = file.parent() {
+            fs::create_dir_all(cartella)?;
+        }
+        let esito = if r.pagina.testo.contains("FALLISCE") { "FALLISCE" } else { "ok" };
+        fs::write(file, format!("controllo della pagina {}: {esito}\n", r.pagina.id))?;
+        Ok(())
+    }
+
+    fn archivia(&mut self, r: &RichiestaArchivia) -> Esito<RispostaArchivia> {
+        // Dove va una riga che non dice la pagina: prima la pagina aperta, poi il filo del discorso.
+        let sottinteso = r
+            .pagina_aperta
+            .map(str::to_string)
+            .or_else(|| {
+                r.storia.iter().rev().filter(|v| !v.annullato).find_map(|v| v.modifiche.last().map(|m| m.pagina.clone()))
+            })
+            .unwrap_or_else(|| "generale/appunti".to_string());
+        let mut modifiche = Vec::new();
+        let mut domande = Vec::new();
+        let mut inoltra = Vec::new();
+        let mut dette: Vec<String> = Vec::new();
+        for riga in r.messaggio.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            // Una riga che inizia con ?? fa fare all'agente finto una domanda, per provare le risposte.
+            if let Some(domanda) = riga.strip_prefix("??") {
+                domande.push(domanda.trim().to_string());
+                continue;
+            }
+            // Una riga che inizia con ? è una domanda della persona: non si archivia, si risponde.
+            // Nella chat di una pagina risponde la pagina; in quella generale `?dominio/pagina: domanda`
+            // la gira alla pagina, e senza indirizzo risponde il coordinatore.
+            // Una domanda girata dal coordinatore è sempre una domanda, anche senza il segno.
+            if let Some(chiesto) = riga.strip_prefix('?').or(r.contesto.girata.then_some(riga)) {
+                let chiesto = chiesto.trim();
+                match (&r.contesto.scheda, r.pagina_aperta, chiesto.split_once(':')) {
+                    (Some(scheda), Some(pagina), _) => {
+                        let file = if scheda.file.is_empty() { "nessuno".to_string() } else { scheda.file.join(", ") };
+                        dette.push(format!("Risposta di {pagina} a «{chiesto}»: stato {}; file: {file}.", scheda.stato));
+                    }
+                    (_, None, Some((pagina, domanda))) if pagina.contains('/') => {
+                        inoltra.push(Inoltro { pagina: pagina.trim().to_string(), domanda: domanda.trim().to_string() });
+                        dette.push(format!("Giro la domanda a {}.", pagina.trim()));
+                    }
+                    _ => dette.push(format!("Risposta del coordinatore a «{chiesto}»: pagine {}.", r.contesto.stati.len())),
+                }
+                continue;
+            }
+
+            let diretta = riga.split_once(':').filter(|(indirizzo, testo)| {
+                indirizzo.contains('/')
+                    && !testo.trim().is_empty()
+                    && indirizzo.chars().all(|c| c.is_alphanumeric() || matches!(c, '/' | '-' | '_'))
+            });
+            match diretta {
+                Some((indirizzo, testo)) => {
+                    modifiche.push(ModificaProposta { pagina: indirizzo.to_string(), testo: testo.trim().to_string() })
+                }
+                None => modifiche.push(ModificaProposta { pagina: sottinteso.clone(), testo: riga.to_string() }),
+            }
+        }
+        let mut nomi: Vec<String> = Vec::new();
+        for m in &modifiche {
+            if !nomi.contains(&m.pagina) {
+                nomi.push(m.pagina.clone());
+            }
+        }
+        let mut risposta = if !dette.is_empty() {
+            dette.join(" ")
+        } else if nomi.is_empty() {
+            "Ho una domanda.".to_string()
+        } else {
+            format!("Ho archiviato in: {}.", nomi.join(", "))
+        };
+        if !r.allegati.is_empty() {
+            risposta.push_str(&format!(" Allegati ricevuti: {}.", r.allegati.len()));
+        }
+        Ok(RispostaArchivia { risposta, modifiche, domande, inoltra })
+    }
+}
+
+/// Crea l'agente indicato; se `tipo` manca, quello scritto nel progetto.
+pub fn crea_agente(config: &Config, tipo: Option<&str>, modello: Option<&str>) -> Esito<Box<dyn Agente>> {
+    let da_config = config.agente.clone().unwrap_or_default();
+    let scelto = tipo.map(str::to_string).or(da_config.tipo.clone()).unwrap_or_else(|| "claude".to_string());
+    match scelto.as_str() {
+        "finto" => Ok(Box::new(FintoAgente::nuovo())),
+        "claude" => Ok(Box::new(ClaudeAgente {
+            comando: da_config.comando.clone().unwrap_or_else(|| "claude".to_string()),
+            config: da_config,
+            modello_forzato: modello.map(str::to_string),
+            interruttore: None,
+        })),
+        altro => Err(Errore(format!("Agente sconosciuto: \"{altro}\". Quelli disponibili sono: claude, finto."))),
+    }
+}

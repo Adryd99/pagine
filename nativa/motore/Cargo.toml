@@ -1,0 +1,15 @@
+[package]
+name = "pagine_motore"
+description = "Il motore delle pagine: dal testo scritto a parole al codice, ricostruendo solo ciò che cambia."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

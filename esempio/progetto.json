@@ -1,0 +1,5 @@
+{
+  "nome": "Esempio: pugnale e veleno",
+  "motore": "node",
+  "agente": { "tipo": "claude", "modello": "sonnet" }
+}
