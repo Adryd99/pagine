@@ -18,7 +18,7 @@ Pagine is a native desktop IDE where the source of truth is not code but **pages
 
 *Pagine* is Italian for *pages*.
 
-> **Status.** Working prototype. The interface is currently in Italian, and the agents run on [Claude Code](https://claude.com/claude-code).
+> **Status.** Working prototype. The interface is available in English and Italian, and the agents run on [Claude Code](https://claude.com/claude-code).
 
 ## Why
 
@@ -88,7 +88,7 @@ cd pagine/nativa
 cargo run --release -p pagine
 ```
 
-Create a project from the welcome screen, or open the `esempio` folder. To try the app without any model, create a project with the `prova` target.
+Switch the interface to English with the `IT` / `EN` button in the left strip. Create a project from the welcome screen, or open the `esempio` folder. To try the app without any model, create a project with the `prova` target.
 
 Developed and tested on Windows. The code is portable Rust, but other platforms are untested.
 
@@ -125,7 +125,7 @@ The suite runs on a deterministic mock agent, with no AI involved.
 
 ## Roadmap
 
-- English interface
+- Agents that answer in the interface language (today they reply in Italian)
 - More build targets
 - Parallel page builds
 - A shared engine guide, so agents do not re-read the engine for every page

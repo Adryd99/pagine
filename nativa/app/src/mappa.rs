@@ -6,6 +6,7 @@ use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sen
 use pagine_motore::blocco::Stato;
 
 use crate::icone::{self, LATO};
+use crate::lingua::{inglese, nome_stato, plurale, t};
 use crate::pagina::cursore;
 use crate::pezzi::{scheda, tenue, Azione};
 use crate::stato::{Selezione, Sessione};
@@ -25,32 +26,39 @@ pub fn mappa(ui: &mut Ui, tema: &Tema, sessione: &Sessione, azioni: &mut Vec<Azi
     ui.horizontal(|ui| {
         ui.add_space(28.0);
         ui.vertical(|ui| {
-            ui.label(RichText::new("Mappa del progetto").size(20.0).strong());
+            ui.label(RichText::new(t("Mappa del progetto")).size(20.0).strong());
             let coda = if !quadro.da_costruire.is_empty() {
-                format!(" {} pagine da costruire.", quadro.da_costruire.len())
+                let quante = quadro.da_costruire.len();
+                if inglese() {
+                    format!(" {quante} {} to build.", plurale(quante, "page", "pages"))
+                } else {
+                    format!(" {quante} pagine da costruire.")
+                }
             } else if !quadro.progetto.pagine.is_empty() {
-                " Tutto è aggiornato.".to_string()
+                t(" Tutto è aggiornato.").to_string()
             } else {
                 String::new()
             };
-            tenue(
-                ui,
-                tema,
+            let (domini, pagine, relazioni) = (quadro.progetto.domini.len(), quadro.progetto.pagine.len(), quadro.progetto.relazioni.len());
+            let conto = if inglese() {
                 format!(
-                    "{} domini, {} pagine, {} relazioni.{coda}",
-                    quadro.progetto.domini.len(),
-                    quadro.progetto.pagine.len(),
-                    quadro.progetto.relazioni.len()
-                ),
-            );
+                    "{domini} {}, {pagine} {}, {relazioni} {}.{coda}",
+                    plurale(domini, "domain", "domains"),
+                    plurale(pagine, "page", "pages"),
+                    plurale(relazioni, "relation", "relations")
+                )
+            } else {
+                format!("{domini} domini, {pagine} pagine, {relazioni} relazioni.{coda}")
+            };
+            tenue(ui, tema, conto);
         });
     });
 
     if quadro.progetto.domini.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Il progetto è vuoto.").size(16.0));
-            tenue(ui, tema, "Scrivi nella chat cosa vuoi costruire: le pagine nasceranno da lì.");
+            ui.label(RichText::new(t("Il progetto è vuoto.")).size(16.0));
+            tenue(ui, tema, t("Scrivi nella chat cosa vuoi costruire: le pagine nasceranno da lì."));
         });
         return;
     }
@@ -98,7 +106,13 @@ pub fn mappa(ui: &mut Ui, tema: &Tema, sessione: &Sessione, azioni: &mut Vec<Azi
         let y = rect.top() + 24.0;
         icone::cartella(&p, Rect::from_center_size(egui::pos2(rect.left() + 20.0, y), egui::vec2(LATO, LATO)), colore, true);
         p.text(egui::pos2(rect.left() + 34.0, y), Align2::LEFT_CENTER, dominio, FontId::proportional(15.0), tema.inchiostro);
-        let quante = if pagine.len() == 1 { "1 pagina".to_string() } else { format!("{} pagine", pagine.len()) };
+        let quante = if inglese() {
+            format!("{} {}", pagine.len(), plurale(pagine.len(), "page", "pages"))
+        } else if pagine.len() == 1 {
+            "1 pagina".to_string()
+        } else {
+            format!("{} pagine", pagine.len())
+        };
         p.text(egui::pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, quante, FontId::proportional(11.0), tema.tenue);
 
         for (j, pagina) in pagine.iter().take(PAGINE_VISIBILI).enumerate() {
@@ -127,7 +141,7 @@ pub fn mappa(ui: &mut Ui, tema: &Tema, sessione: &Sessione, azioni: &mut Vec<Azi
                 FontId::proportional(13.0),
                 tema.inchiostro,
             );
-            if risposta.on_hover_text(stato.nome()).clicked() {
+            if risposta.on_hover_text(nome_stato(stato)).clicked() {
                 azioni.push(Azione::Scegli(Selezione::Pagina(pagina.id.clone())));
             }
         }
@@ -135,7 +149,11 @@ pub fn mappa(ui: &mut Ui, tema: &Tema, sessione: &Sessione, azioni: &mut Vec<Azi
             p.text(
                 egui::pos2(rect.left() + 14.0, rect.bottom() - 14.0),
                 Align2::LEFT_CENTER,
-                format!("e altre {}", pagine.len() - PAGINE_VISIBILI),
+                if inglese() {
+                    format!("and {} more", pagine.len() - PAGINE_VISIBILI)
+                } else {
+                    format!("e altre {}", pagine.len() - PAGINE_VISIBILI)
+                },
                 FontId::proportional(11.0),
                 tema.tenue,
             );
@@ -173,13 +191,13 @@ pub fn valori(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
             ui.add_space(28.0);
             ui.vertical(|ui| {
                 ui.set_width((ui.available_width() - 28.0).min(900.0));
-                ui.label(RichText::new("Valori").size(20.0).strong());
-                tenue(ui, tema, "Tutti i numeri del progetto. Cambiarli non ricostruisce nessuna pagina.");
+                ui.label(RichText::new(t("Valori")).size(20.0).strong());
+                tenue(ui, tema, t("Tutti i numeri del progetto. Cambiarli non ricostruisce nessuna pagina."));
                 ui.add_space(10.0);
 
                 if sessione.quadro.valori.is_empty() {
                     ui.add_space(30.0);
-                    tenue(ui, tema, "Ancora nessun cursore. Nascono da soli quando l'agente legge una pagina e ne scrive il riepilogo.");
+                    tenue(ui, tema, t("Ancora nessun cursore. Nascono da soli quando l'agente legge una pagina e ne scrive il riepilogo."));
                     return;
                 }
 

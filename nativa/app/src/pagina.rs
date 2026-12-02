@@ -5,6 +5,7 @@ use pagine_motore::blocco::Stato;
 use pagine_motore::progetto::Cursore;
 
 use crate::icone::{self};
+use crate::lingua::{inglese, motivo_stato, scegli, t, t_dinamico};
 use crate::pezzi::{chip_stato, pulsante, pulsante_nudo, pulsante_pieno, punti, riquadro, scheda, tenue, titolo_sezione, Azione};
 use crate::stato::{chiave_risposta_pagina, Lavoro, Selezione, Sessione};
 use crate::tema::{colore_dominio, Tema};
@@ -28,7 +29,7 @@ pub fn cursore(ui: &mut Ui, tema: &Tema, voce: &mut Cursore) -> Option<f64> {
         da_salvare = Some(voce.valore);
     }
     if !voce.da.is_empty() {
-        ui.label(RichText::new(format!("da: «{}»", voce.da)).color(tema.tenue).italics().size(11.5));
+        ui.label(RichText::new(if inglese() { format!("from: “{}”", voce.da) } else { format!("da: «{}»", voce.da) }).color(tema.tenue).italics().size(11.5));
     }
     da_salvare
 }
@@ -52,31 +53,33 @@ fn intestazione(ui: &mut Ui, tema: &Tema, sessione: &Sessione, id: &str, nuova: 
                 ui.label(RichText::new("/").color(tema.bordo).size(20.0));
             }
             let ultimo = i == parti.len() - 1;
-            let testo = RichText::new(*parte).size(20.0);
+            // La cartella fissa delle relazioni si mostra tradotta; l'indirizzo vero non cambia.
+            let mostrata = if relazione && i == 0 { t_dinamico(parte) } else { parte.to_string() };
+            let testo = RichText::new(mostrata).size(20.0);
             ui.label(if ultimo { testo.strong() } else { testo.color(tema.tenue) });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !nuova && pulsante_nudo(ui, tema, "Elimina").clicked() {
+            if !nuova && pulsante_nudo(ui, tema, t("Elimina")).clicked() {
                 azioni.push(Azione::ChiediElimina(id.to_string()));
             }
-            if stato == Some(Stato::Costruita) && pulsante(ui, "L'ho provata", true).clicked() {
+            if stato == Some(Stato::Costruita) && pulsante(ui, t("L'ho provata"), true).clicked() {
                 azioni.push(Azione::Provata(id.to_string()));
             }
             let libero = sessione.in_corso.is_none();
             if let Some(stato) = stato {
                 let documento = stato == Stato::Documento;
-                let etichetta = if documento { "Torna pagina di gioco" } else { "È un documento" };
+                let etichetta = if documento { t("Torna pagina di gioco") } else { t("È un documento") };
                 let spiegazione = if documento {
-                    "Questa pagina tornerà a essere costruita come codice."
+                    t("Questa pagina tornerà a essere costruita come codice.")
                 } else {
-                    "Un documento (visione, stile, appunti) si legge ma non diventa codice: la build lo salta."
+                    t("Un documento (visione, stile, appunti) si legge ma non diventa codice: la build lo salta.")
                 };
                 if ui.add_enabled(libero, egui::Button::new(etichetta)).on_hover_text(spiegazione).clicked() {
                     azioni.push(Azione::Documento { id: id.to_string(), documento: !documento });
                 }
                 if matches!(stato, Stato::Scritta | Stato::DaRivedere)
-                    && pulsante(ui, "Costruisci questa pagina", libero)
-                        .on_hover_text("Costruisce solo questa pagina, lasciando le altre come sono.")
+                    && pulsante(ui, t("Costruisci questa pagina"), libero)
+                        .on_hover_text(t("Costruisce solo questa pagina, lasciando le altre come sono."))
                         .clicked()
                 {
                     azioni.push(Azione::BuildPagina(id.to_string()));
@@ -87,16 +90,20 @@ fn intestazione(ui: &mut Ui, tema: &Tema, sessione: &Sessione, id: &str, nuova: 
 
     ui.horizontal_wrapped(|ui| {
         if nuova {
-            tenue(ui, tema, "Pagina nuova: scrivi e salva.");
+            tenue(ui, tema, t("Pagina nuova: scrivi e salva."));
         } else if relazione {
             let domini = sessione.quadro.progetto.relazioni.iter().find(|r| r.id == id).map(|r| r.domini.clone()).unwrap_or_default();
-            let tra = if domini.len() == 2 { format!(" tra {} e {}", domini[0], domini[1]) } else { String::new() };
-            tenue(ui, tema, format!("Relazione{tra}. La leggono gli agenti dei due domini."));
+            let frase = match (domini.len() == 2, inglese()) {
+                (true, true) => format!("Relation between {} and {}. The agents of both domains read it.", domini[0], domini[1]),
+                (true, false) => format!("Relazione tra {} e {}. La leggono gli agenti dei due domini.", domini[0], domini[1]),
+                (false, _) => t("Relazione. La leggono gli agenti dei due domini.").to_string(),
+            };
+            tenue(ui, tema, frase);
         } else if let Some(stato) = stato {
             chip_stato(ui, tema, stato);
             if let Some((_, motivo)) = sessione.quadro.stati.get(id) {
                 if !motivo.is_empty() {
-                    tenue(ui, tema, motivo.clone());
+                    tenue(ui, tema, motivo_stato(motivo));
                 }
             }
         }
@@ -118,19 +125,19 @@ fn riepilogo(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &str, azioni
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let nota = if vecchio && in_build {
-                        "Il testo è cambiato: la build rifarà il riepilogo quando riprende questa pagina."
+                        t("Il testo è cambiato: la build rifarà il riepilogo quando riprende questa pagina.")
                     } else if vecchio {
-                        "Il testo è cambiato: il riepilogo va rifatto."
+                        t("Il testo è cambiato: il riepilogo va rifatto.")
                     } else {
-                        "L'agente legge la pagina e dice a parole cosa costruirà."
+                        t("L'agente legge la pagina e dice a parole cosa costruirà.")
                     };
-                    titolo_sezione(ui, tema, "Ho capito che", nota);
+                    titolo_sezione(ui, tema, t("Ho capito che"), nota);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if in_attesa {
                         ui.spinner();
-                        tenue(ui, tema, "Leggo la pagina…");
-                    } else if pulsante_pieno(ui, tema, "Chiedi cosa ha capito", libero).clicked() {
+                        tenue(ui, tema, t("Leggo la pagina…"));
+                    } else if pulsante_pieno(ui, tema, t("Chiedi cosa ha capito"), libero).clicked() {
                         azioni.push(Azione::Capisci(id.to_string()));
                     }
                 });
@@ -141,23 +148,23 @@ fn riepilogo(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &str, azioni
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 let nota = if !r.domande.is_empty() {
-                    "Ci sono domande: rispondi qui sotto, e il riepilogo viene rifatto."
+                    t("Ci sono domande: rispondi qui sotto, e il riepilogo viene rifatto.")
                 } else if r.confermato {
-                    "Confermato da te. Resta fisso finché non cambi il testo."
+                    t("Confermato da te. Resta fisso finché non cambi il testo.")
                 } else {
-                    "Leggi i punti: se vanno bene, conferma."
+                    t("Leggi i punti: se vanno bene, conferma.")
                 };
-                titolo_sezione(ui, tema, "Ho capito che", nota);
+                titolo_sezione(ui, tema, t("Ho capito che"), nota);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if r.confermato {
-                    ui.label(RichText::new("Confermato").color(tema.bene).strong());
-                } else if pulsante_pieno(ui, tema, "Conferma", r.domande.is_empty() && puo_sbloccare).clicked() {
+                    ui.label(RichText::new(t("Confermato")).color(tema.bene).strong());
+                } else if pulsante_pieno(ui, tema, t("Conferma"), r.domande.is_empty() && puo_sbloccare).clicked() {
                     azioni.push(Azione::Conferma(id.to_string()));
                 }
                 if in_attesa {
                     ui.spinner();
-                } else if ui.add_enabled(libero, egui::Button::new(RichText::new("Rifai").color(tema.tenue)).frame(false)).clicked() {
+                } else if ui.add_enabled(libero, egui::Button::new(RichText::new(t("Rifai")).color(tema.tenue)).frame(false)).clicked() {
                     azioni.push(Azione::Capisci(id.to_string()));
                 }
             });
@@ -166,7 +173,7 @@ fn riepilogo(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &str, azioni
 
         if !r.domande.is_empty() {
             riquadro(ui, tema.fondo_avviso, |ui| {
-                ui.label(RichText::new("Domande").color(tema.avviso).strong());
+                ui.label(RichText::new(t("Domande")).color(tema.avviso).strong());
                 let mut scritta = false;
                 let mut invio = false;
                 for (i, domanda) in r.domande.iter().enumerate() {
@@ -174,22 +181,22 @@ fn riepilogo(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &str, azioni
                     ui.add(egui::Label::new(RichText::new(domanda).color(tema.avviso)).wrap());
                     // Ogni domanda ha la sua casella: la risposta resta legata a quella domanda.
                     let testo = sessione.risposte.entry(chiave_risposta_pagina(id, i)).or_default();
-                    let campo = ui.add(egui::TextEdit::singleline(testo).hint_text("La tua risposta…").desired_width(f32::INFINITY));
+                    let campo = ui.add(egui::TextEdit::singleline(testo).hint_text(t("La tua risposta…")).desired_width(f32::INFINITY));
                     scritta |= !testo.trim().is_empty();
                     invio |= campo.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let pronto = scritta && puo_sbloccare && !da_salvare;
-                    if (pulsante_pieno(ui, tema, "Invia le risposte", pronto).clicked() || invio) && pronto {
+                    if (pulsante_pieno(ui, tema, t("Invia le risposte"), pronto).clicked() || invio) && pronto {
                         azioni.push(Azione::RispondiPagina(id.to_string()));
                     }
                     if da_salvare {
-                        ui.label(RichText::new("Prima salva le modifiche al testo.").color(tema.avviso).size(12.0));
+                        ui.label(RichText::new(t("Prima salva le modifiche al testo.")).color(tema.avviso).size(12.0));
                     } else if in_build {
-                        ui.label(RichText::new("La build riprende questa pagina da sola, dopo le altre.").color(tema.avviso).size(12.0));
+                        ui.label(RichText::new(t("La build riprende questa pagina da sola, dopo le altre.")).color(tema.avviso).size(12.0));
                     } else {
-                        ui.label(RichText::new("Finiscono nella pagina, sotto «Chiarimenti».").color(tema.avviso).size(12.0));
+                        ui.label(RichText::new(t("Finiscono nella pagina, sotto «Chiarimenti».")).color(tema.avviso).size(12.0));
                     }
                 });
             });
@@ -200,7 +207,7 @@ fn riepilogo(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &str, azioni
         if !r.parti.aspetto.is_empty() || !r.parti.carattere.is_empty() {
             ui.add_space(4.0);
             ui.separator();
-            for (nome, testo) in [("Aspetto.", &r.parti.aspetto), ("Carattere.", &r.parti.carattere)] {
+            for (nome, testo) in [(t("Aspetto."), &r.parti.aspetto), (t("Carattere."), &r.parti.carattere)] {
                 if !testo.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(nome).strong());
@@ -234,7 +241,7 @@ pub fn pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
                     let Some(editor) = sessione.editor.as_mut() else { return };
                     ui.add(
                         egui::TextEdit::multiline(&mut editor.testo)
-                            .hint_text("Descrivi a parole cosa deve fare, come lo diresti in chat.")
+                            .hint_text(t("Descrivi a parole cosa deve fare, come lo diresti in chat."))
                             .font(FontId::proportional(16.0))
                             .desired_width(f32::INFINITY)
                             .desired_rows(8)
@@ -245,18 +252,19 @@ pub fn pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
                     let vuoto = editor.testo.trim().is_empty();
                     ui.horizontal(|ui| {
                         let nota = if modificato {
-                            "Modifiche non salvate. Ctrl+S per salvare."
+                            t("Modifiche non salvate. Ctrl+S per salvare.")
                         } else if nuova {
-                            "Scrivi il testo della pagina."
+                            t("Scrivi il testo della pagina.")
                         } else {
-                            "Salvata."
+                            t("Salvata.")
                         };
                         tenue(ui, tema, nota);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if pulsante_pieno(ui, tema, "Salva", modificato && !vuoto).clicked() {
+                            if pulsante_pieno(ui, tema, t("Salva"), modificato && !vuoto).clicked() {
                                 azioni.push(Azione::Salva);
                             }
-                            if modificato && !nuova && pulsante_nudo(ui, tema, "Annulla").clicked() {
+                            // Qui «Annulla» rimette il testo salvato: in inglese è «Revert».
+                            if modificato && !nuova && pulsante_nudo(ui, tema, scegli("Annulla", "Revert")).clicked() {
                                 editor.testo = editor.originale.clone();
                             }
                         });
@@ -270,8 +278,8 @@ pub fn pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
                 if !nuova && !relazione && documento {
                     ui.add_space(10.0);
                     scheda(ui, tema, |ui| {
-                        titolo_sezione(ui, tema, "Documento", "Questa pagina si legge, ma non diventa codice: la build la salta.");
-                        tenue(ui, tema, "Usala per visione, stile, appunti e tutto ciò che descrive il progetto senza essere una parte da costruire.");
+                        titolo_sezione(ui, tema, t("Documento"), t("Questa pagina si legge, ma non diventa codice: la build la salta."));
+                        tenue(ui, tema, t("Usala per visione, stile, appunti e tutto ciò che descrive il progetto senza essere una parte da costruire."));
                     });
                 } else if !nuova && !relazione {
                     resto_della_pagina(ui, tema, sessione, &id, azioni);
@@ -287,7 +295,7 @@ fn resto_della_pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &st
     if let Some(dettaglio) = sessione.quadro.blocco.pagine.get(id).and_then(|v| v.dettaglio.clone()).filter(|d| !d.is_empty()) {
         ui.add_space(10.0);
         riquadro(ui, tema.fondo_avviso, |ui| {
-            egui::CollapsingHeader::new(RichText::new("L'ultima build di questa pagina non è riuscita").color(tema.avviso).strong())
+            egui::CollapsingHeader::new(RichText::new(t("L'ultima build di questa pagina non è riuscita")).color(tema.avviso).strong())
                 .id_salt(("errore", id))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(dettaglio).monospace().size(11.5).color(tema.avviso)).wrap());
@@ -302,7 +310,7 @@ fn resto_della_pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &st
     ui.add_space(10.0);
     let chiave = sessione.quadro.riepiloghi.get(id).map(|r| r.chiave.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| id.to_string());
     scheda(ui, tema, |ui| {
-        titolo_sezione(ui, tema, "Cursori", "I numeri di questa pagina. Cambiarli non ricostruisce nulla.");
+        titolo_sezione(ui, tema, t("Cursori"), t("I numeri di questa pagina. Cambiarli non ricostruisce nulla."));
         ui.add_space(4.0);
         match sessione.quadro.valori.get_mut(&chiave) {
             Some(cursori) if !cursori.is_empty() => {
@@ -319,7 +327,7 @@ fn resto_della_pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &st
                 }
             }
             _ => {
-                tenue(ui, tema, "Nessun cursore. Nascono da soli quando l'agente legge la pagina.");
+                tenue(ui, tema, t("Nessun cursore. Nascono da soli quando l'agente legge la pagina."));
             }
         }
     });
@@ -330,7 +338,7 @@ fn resto_della_pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &st
     if !relazioni.is_empty() {
         ui.add_space(10.0);
         scheda(ui, tema, |ui| {
-            titolo_sezione(ui, tema, "Relazioni", "Le pagine che collegano questo dominio agli altri.");
+            titolo_sezione(ui, tema, t("Relazioni"), t("Le pagine che collegano questo dominio agli altri."));
             for r in &relazioni {
                 let nome = r.strip_prefix("relazioni/").unwrap_or(r);
                 if ui.link(nome).clicked() {
@@ -342,7 +350,7 @@ fn resto_della_pagina(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, id: &st
     if !file.is_empty() {
         ui.add_space(10.0);
         scheda(ui, tema, |ui| {
-            titolo_sezione(ui, tema, "Codice prodotto", "Scritto dagli agenti. Non serve aprirlo.");
+            titolo_sezione(ui, tema, t("Codice prodotto"), t("Scritto dagli agenti. Non serve aprirlo."));
             for f in &file {
                 ui.label(RichText::new(f).monospace().size(12.0).color(tema.tenue));
             }

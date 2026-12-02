@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, Response, RichText, Stroke, Ui};
 use pagine_motore::blocco::Stato;
 
+use crate::lingua::t;
 use crate::stato::Selezione;
 use crate::tema::{tenue_di, Tema};
 
@@ -21,6 +22,8 @@ pub enum Azione {
     Chat(String),
     AnnullaChat(String),
     CambiaTema,
+    /// Passa dall'italiano all'inglese e viceversa.
+    CambiaLingua,
     ChiudiProgetto,
     /// Scrive nella pagina le risposte alle domande dell'agente e rifà il riepilogo.
     RispondiPagina(String),
@@ -94,11 +97,11 @@ pub fn titolo_sezione(ui: &mut Ui, tema: &Tema, titolo: &str, nota: &str) {
 pub fn chip_stato(ui: &mut Ui, tema: &Tema, stato: Stato) {
     let colore = tema.colore_stato(stato);
     let nome = match stato {
-        Stato::Scritta => "Scritta",
-        Stato::Costruita => "Costruita",
-        Stato::Provata => "Provata",
-        Stato::DaRivedere => "Da rivedere",
-        Stato::Documento => "Documento",
+        Stato::Scritta => t("Scritta"),
+        Stato::Costruita => t("Costruita"),
+        Stato::Provata => t("Provata"),
+        Stato::DaRivedere => t("Da rivedere"),
+        Stato::Documento => t("Documento"),
     };
     chip(ui, nome, colore);
 }

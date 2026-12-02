@@ -5,6 +5,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, 
 use pagine_motore::build::{FileBuild, Origine};
 
 use crate::icone::{self, LATO};
+use crate::lingua::{inglese, t};
 use crate::pezzi::{chip, tenue, Azione};
 use crate::stato::{Selezione, Sessione};
 use crate::tema::{colore_dominio, Tema};
@@ -16,9 +17,18 @@ const RIENTRO: f32 = 14.0;
 fn aspetto(tema: &Tema, origine: &Origine) -> (&'static str, Color32, String) {
     match origine {
         Origine::Pagina(id) => ("C", colore_dominio(id.split('/').next().unwrap_or("")), id.clone()),
-        Origine::Controllo(id) => ("T", tema.bene, format!("controlli di {id}")),
-        Origine::Motore => ("M", tema.tenue, "motore delle pagine".to_string()),
+        Origine::Controllo(id) => ("T", tema.bene, if inglese() { format!("checks for {id}") } else { format!("controlli di {id}") }),
+        Origine::Motore => ("M", tema.tenue, t("motore delle pagine").to_string()),
         Origine::Altro => ("·", tema.tenue, String::new()),
+    }
+}
+
+/// «file» in italiano non cambia al plurale; in inglese sì.
+fn scegli_file(quanti: usize) -> &'static str {
+    if inglese() && quanti != 1 {
+        "files"
+    } else {
+        "file"
     }
 }
 
@@ -107,15 +117,20 @@ pub fn vista(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
             let conta = |quale: fn(&Origine) -> bool| struttura.file.iter().filter(|f| quale(&f.origine)).count();
             let riassunto = if struttura.esiste {
                 format!(
-                    "{} file: {} di codice, {} di controlli, {} del motore, {} altri.",
+                    "{} {}: {} {}, {} {}, {} {}, {} {}.",
                     struttura.file.len(),
+                    scegli_file(struttura.file.len()),
                     conta(|o| matches!(o, Origine::Pagina(_))),
+                    t("di codice"),
                     conta(|o| matches!(o, Origine::Controllo(_))),
+                    t("di controlli"),
                     conta(|o| matches!(o, Origine::Motore)),
+                    t("del motore"),
                     conta(|o| matches!(o, Origine::Altro)),
+                    t("altri"),
                 )
             } else {
-                "Il codice prodotto dalle pagine. Qui è in sola lettura: per cambiarlo si cambia la pagina.".to_string()
+                t("Il codice prodotto dalle pagine. Qui è in sola lettura: per cambiarlo si cambia la pagina.").to_string()
             };
             tenue(ui, tema, riassunto);
             ui.add(egui::Label::new(RichText::new(struttura.cartella.display().to_string()).monospace().size(11.5).color(tema.tenue)).truncate());
@@ -126,8 +141,8 @@ pub fn vista(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
     if !struttura.esiste || struttura.file.is_empty() {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Non c'è ancora codice.").size(16.0));
-            tenue(ui, tema, "Avvia una build: i file compariranno qui, ognuno con la pagina che lo ha prodotto.");
+            ui.label(RichText::new(t("Non c'è ancora codice.")).size(16.0));
+            tenue(ui, tema, t("Avvia una build: i file compariranno qui, ognuno con la pagina che lo ha prodotto."));
         });
         return;
     }
@@ -144,7 +159,7 @@ pub fn vista(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (lettera, nome, colore) in
-                    [("C", "codice di una pagina", tema.accento), ("T", "controlli", tema.bene), ("M", "motore", tema.tenue)]
+                    [("C", t("codice di una pagina"), tema.accento), ("T", t("controlli"), tema.bene), ("M", t("motore"), tema.tenue)]
                 {
                     let (zona, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
                     icone::bollino(ui.painter(), zona, colore, lettera, true, None, tema.carta);
@@ -162,7 +177,7 @@ pub fn vista(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
         let Some((percorso, testo)) = &sessione.file_build else {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                tenue(ui, tema, "Scegli un file a sinistra per vederne il contenuto.");
+                tenue(ui, tema, t("Scegli un file a sinistra per vederne il contenuto."));
             });
             return;
         };
@@ -171,25 +186,25 @@ pub fn vista(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec
             ui.label(RichText::new(percorso).monospace().strong());
             match &origine {
                 Some(Origine::Pagina(id)) => {
-                    chip(ui, "codice", tema.accento);
-                    tenue(ui, tema, "scritto per la pagina");
+                    chip(ui, t("codice"), tema.accento);
+                    tenue(ui, tema, t("scritto per la pagina"));
                     if ui.link(id).clicked() {
                         azioni.push(Azione::Scegli(Selezione::Pagina(id.clone())));
                     }
                 }
                 Some(Origine::Controllo(id)) => {
-                    chip(ui, "controlli", tema.bene);
-                    tenue(ui, tema, "verificano la pagina");
+                    chip(ui, t("controlli"), tema.bene);
+                    tenue(ui, tema, t("verificano la pagina"));
                     if ui.link(id).clicked() {
                         azioni.push(Azione::Scegli(Selezione::Pagina(id.clone())));
                     }
                 }
                 Some(Origine::Motore) => {
-                    chip(ui, "motore", tema.tenue);
-                    tenue(ui, tema, "scritto dal motore delle pagine: collega i moduli e porta i cursori");
+                    chip(ui, t("motore"), tema.tenue);
+                    tenue(ui, tema, t("scritto dal motore delle pagine: collega i moduli e porta i cursori"));
                 }
                 _ => {
-                    tenue(ui, tema, "nessuna pagina lo ha prodotto");
+                    tenue(ui, tema, t("nessuna pagina lo ha prodotto"));
                 }
             }
         });

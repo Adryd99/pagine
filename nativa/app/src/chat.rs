@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Ui};
 use pagine_motore::chat::{storia_di, VoceChat};
 
+use crate::lingua::{inglese, scegli, t, t_dinamico};
 use crate::pezzi::{chip, pulsante, pulsante_nudo, riquadro, tenue, Azione};
 use crate::stato::{chiave_risposta_chat, Lavoro, Selezione, Sessione};
 use crate::tema::Tema;
@@ -30,7 +31,7 @@ fn fumetto(ui: &mut Ui, tema: &Tema, testo: &str, allegati: &[String]) {
                     for allegato in allegati {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("Allegato: {}", nome_file(allegato))).color(tema.su_accento).size(11.5).italics(),
+                                RichText::new(format!("{}: {}", t("Allegato"), nome_file(allegato))).color(tema.su_accento).size(11.5).italics(),
                             )
                             .wrap(),
                         );
@@ -61,14 +62,14 @@ fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, risposte: Risposte, azion
                 ui.add(egui::Label::new(voce.risposta.as_str()).wrap());
             }
             if voce.risposta.is_empty() && voce.modifiche.is_empty() && voce.domande.is_empty() && voce.girate.is_empty() {
-                tenue(ui, tema, "Nessuna risposta.");
+                tenue(ui, tema, t("Nessuna risposta."));
             }
             // Le domande che il coordinatore ha girato alle pagine, ognuna con la risposta del responsabile.
             for girata in &voce.girate {
                 riquadro(ui, tema.incavo, |ui| {
                     ui.horizontal(|ui| {
-                        chip(ui, "girata a", tema.accento);
-                        if ui.link(&girata.pagina).on_hover_text("Apri la pagina: lì puoi continuare il discorso con il suo responsabile.").clicked() {
+                        chip(ui, t("girata a"), tema.accento);
+                        if ui.link(&girata.pagina).on_hover_text(t("Apri la pagina: lì puoi continuare il discorso con il suo responsabile.")).clicked() {
                             azioni.push(Azione::Scegli(Selezione::Pagina(girata.pagina.clone())));
                         }
                     });
@@ -80,7 +81,7 @@ fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, risposte: Risposte, azion
                 riquadro(ui, tema.incavo, |ui| {
                     ui.horizontal(|ui| {
                         let colore = if modifica.azione == "creata" { tema.bene } else { tema.accento };
-                        chip(ui, &modifica.azione, colore);
+                        chip(ui, &t_dinamico(&modifica.azione), colore);
                         if voce.annullato {
                             tenue(ui, tema, modifica.pagina.clone());
                         } else if ui.link(&modifica.pagina).clicked() {
@@ -92,7 +93,7 @@ fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, risposte: Risposte, azion
             }
             if !voce.domande.is_empty() {
                 riquadro(ui, tema.fondo_avviso, |ui| {
-                    ui.label(RichText::new("Da chiarire").color(tema.avviso).strong());
+                    ui.label(RichText::new(t("Da chiarire")).color(tema.avviso).strong());
                     for (i, domanda) in voce.domande.iter().enumerate() {
                         ui.add(egui::Label::new(RichText::new(domanda).color(tema.avviso)).wrap());
                         if !risposte.attive {
@@ -104,13 +105,18 @@ fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, risposte: Risposte, azion
                         let mut manda = false;
                         ui.horizontal(|ui| {
                             let campo = ui.add(
-                                egui::TextEdit::singleline(testo).hint_text("La tua risposta…").desired_width(ui.available_width() - 86.0),
+                                egui::TextEdit::singleline(testo).hint_text(t("La tua risposta…")).desired_width(ui.available_width() - 86.0),
                             );
                             manda = campo.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            manda |= pulsante(ui, "Rispondi", !testo.trim().is_empty()).clicked();
+                            manda |= pulsante(ui, t("Rispondi"), !testo.trim().is_empty()).clicked();
                         });
                         if manda && !testo.trim().is_empty() {
-                            azioni.push(Azione::Chat(format!("In risposta a «{domanda}»: {}", testo.trim())));
+                            let messaggio = if inglese() {
+                                format!("In reply to “{domanda}”: {}", testo.trim())
+                            } else {
+                                format!("In risposta a «{domanda}»: {}", testo.trim())
+                            };
+                            azioni.push(Azione::Chat(messaggio));
                             risposte.testi.remove(&chiave);
                         }
                     }
@@ -118,8 +124,9 @@ fn risposta(ui: &mut Ui, tema: &Tema, voce: &VoceChat, risposte: Risposte, azion
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if voce.annullato {
-                    tenue(ui, tema, "Annullato");
-                } else if !voce.modifiche.is_empty() && pulsante_nudo(ui, tema, "Annulla").clicked() {
+                    tenue(ui, tema, t("Annullato"));
+                // Qui «Annulla» toglie le modifiche fatte da un messaggio: in inglese è «Undo».
+                } else if !voce.modifiche.is_empty() && pulsante_nudo(ui, tema, scegli("Annulla", "Undo")).clicked() {
                     azioni.push(Azione::AnnullaChat(voce.id.clone()));
                 }
             });
@@ -144,7 +151,7 @@ fn allegati_in_attesa(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(nome).size(12.0));
                         if ui
-                            .add(egui::Button::new(RichText::new("togli").color(tema.tenue).size(11.0)).frame(false))
+                            .add(egui::Button::new(RichText::new(t("togli")).color(tema.tenue).size(11.0)).frame(false))
                             .on_hover_text(percorso.display().to_string())
                             .clicked()
                         {
@@ -183,8 +190,8 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Chat").strong().size(14.0));
                 match &argomento {
-                    Some(id) => chip(ui, &format!("su {id}"), tema.accento),
-                    None => chip(ui, "coordinatore", tema.tenue),
+                    Some(id) => chip(ui, &if inglese() { format!("on {id}") } else { format!("su {id}") }, tema.accento),
+                    None => chip(ui, t("coordinatore"), tema.tenue),
                 }
             });
 
@@ -192,8 +199,9 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
                 // A chat vuota c'è più spazio per spiegare e per scrivere.
                 ui.add_space(4.0);
                 let spiegazione = match &argomento {
+                    Some(id) if inglese() => format!("Here you talk to the owner of {id}. Ask about the page, the build or the code, think things through together, or say what must change: it gets written into the page."),
                     Some(id) => format!("Qui parli con il responsabile di {id}. Chiedigli della pagina, della build o del codice, ragiona con lui, oppure digli cosa deve cambiare: lo scrive nella pagina."),
-                    None => "Qui parli con il coordinatore, che vede tutto il progetto. Chiedigli a che punto siamo o come stanno insieme le parti: le domande sui dettagli le gira alla pagina responsabile. Se gli dici cosa vuoi costruire, lo scrive nella pagina giusta.".to_string(),
+                    None => t("Qui parli con il coordinatore, che vede tutto il progetto. Chiedigli a che punto siamo o come stanno insieme le parti: le domande sui dettagli le gira alla pagina responsabile. Se gli dici cosa vuoi costruire, lo scrive nella pagina giusta.").to_string(),
                 };
                 ui.add(egui::Label::new(RichText::new(spiegazione).color(tema.tenue).size(12.5)).wrap());
                 if sessione.quadro.tipo_agente == "finto" {
@@ -201,7 +209,7 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
                     riquadro(ui, tema.fondo_avviso, |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Agente finto: non capisce il linguaggio. Per scrivere usa dominio/pagina: testo. Per chiedere comincia con ?, e al coordinatore ?dominio/pagina: domanda.")
+                                RichText::new(t("Agente finto: non capisce il linguaggio. Per scrivere usa dominio/pagina: testo. Per chiedere comincia con ?, e al coordinatore ?dominio/pagina: domanda."))
                                     .color(tema.avviso)
                                     .size(12.0),
                             )
@@ -229,7 +237,7 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
                             fumetto(ui, tema, testo, &nomi);
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                tenue(ui, tema, if argomento.is_some() { "Ci penso…" } else { "Il coordinatore ci pensa…" });
+                                tenue(ui, tema, if argomento.is_some() { t("Ci penso…") } else { t("Il coordinatore ci pensa…") });
                             });
                         }
                     });
@@ -242,7 +250,7 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
             let righe = sessione.testo_chat.lines().count().clamp(minime, 8);
             let campo = ui.add(
                 egui::TextEdit::multiline(&mut sessione.testo_chat)
-                    .hint_text("Chiedi o scrivi cosa vuoi, con parole tue…")
+                    .hint_text(t("Chiedi o scrivi cosa vuoi, con parole tue…"))
                     .desired_width(f32::INFINITY)
                     .desired_rows(righe)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
@@ -250,11 +258,11 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
             let invio = campo.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
             let pronto = libero && (!sessione.testo_chat.trim().is_empty() || !sessione.allegati_chat.is_empty());
             ui.horizontal(|ui| {
-                if pulsante(ui, "Allega", libero)
-                    .on_hover_text("Scegli uno o più file. Puoi anche trascinarli sulla finestra.")
+                if pulsante(ui, t("Allega"), libero)
+                    .on_hover_text(t("Scegli uno o più file. Puoi anche trascinarli sulla finestra."))
                     .clicked()
                 {
-                    if let Some(scelti) = rfd::FileDialog::new().set_title("Allega file").pick_files() {
+                    if let Some(scelti) = rfd::FileDialog::new().set_title(t("Allega file")).pick_files() {
                         for percorso in scelti {
                             if !sessione.allegati_chat.contains(&percorso) {
                                 sessione.allegati_chat.push(percorso);
@@ -262,11 +270,11 @@ pub fn chat(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Vec<
                         }
                     }
                 }
-                tenue(ui, tema, "Invio per mandare").on_hover_text("Maiusc+Invio per andare a capo");
+                tenue(ui, tema, t("Invio per mandare")).on_hover_text(t("Maiusc+Invio per andare a capo"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let manda = ui.add_enabled(
                         pronto,
-                        egui::Button::new(RichText::new("Invia").color(tema.su_accento).strong())
+                        egui::Button::new(RichText::new(t("Invia")).color(tema.su_accento).strong())
                             .fill(tema.accento)
                             .corner_radius(CornerRadius::same(7)),
                     );

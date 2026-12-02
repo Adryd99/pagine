@@ -5,6 +5,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, Response, 
 use pagine_motore::blocco::Stato;
 
 use crate::icone::{self, Strumento, LATO};
+use crate::lingua::{inglese, motivo_stato, nome_stato, t, t_dinamico};
 use crate::pezzi::Azione;
 use crate::stato::{Selezione, Sessione};
 use crate::tema::{colore_dominio, Tema};
@@ -25,34 +26,50 @@ fn pulsante_striscia(ui: &mut Ui, tema: &Tema, quale: Strumento, suggerimento: &
     risposta.on_hover_text(suggerimento)
 }
 
+/// Il pulsante della lingua: mostra la sigla di quella attuale.
+/// Il suggerimento è scritto nella lingua a cui si passa, così lo capisce chi la cerca.
+fn pulsante_lingua(ui: &mut Ui, tema: &Tema) -> Response {
+    let (rect, risposta) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::click());
+    let p = ui.painter();
+    if risposta.hovered() {
+        p.rect_filled(rect, CornerRadius::same(8), tema.velo);
+    }
+    let (sigla, suggerimento) = if inglese() { ("EN", "Passa all'italiano") } else { ("IT", "Switch to English") };
+    p.text(rect.center(), Align2::CENTER_CENTER, sigla, FontId::proportional(12.5), tema.tenue);
+    risposta.on_hover_text(suggerimento)
+}
+
 /// La striscia degli strumenti, come le finestre degli strumenti di un IDE.
 pub fn striscia(ui: &mut Ui, tema: &Tema, sessione: &Sessione, azioni: &mut Vec<Azione>) {
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.vertical_centered(|ui| {
         ui.add_space(2.0);
         let su_pagina = matches!(sessione.selezione, Selezione::Pagina(_) | Selezione::Nuova(_));
-        pulsante_striscia(ui, tema, Strumento::Albero, "Progetto", su_pagina);
-        if pulsante_striscia(ui, tema, Strumento::Mappa, "Mappa", sessione.selezione == Selezione::Mappa).clicked() {
+        pulsante_striscia(ui, tema, Strumento::Albero, t("Progetto"), su_pagina);
+        if pulsante_striscia(ui, tema, Strumento::Mappa, t("Mappa"), sessione.selezione == Selezione::Mappa).clicked() {
             azioni.push(Azione::Scegli(Selezione::Mappa));
         }
-        if pulsante_striscia(ui, tema, Strumento::Valori, "Valori", sessione.selezione == Selezione::Valori).clicked() {
+        if pulsante_striscia(ui, tema, Strumento::Valori, t("Valori"), sessione.selezione == Selezione::Valori).clicked() {
             azioni.push(Azione::Scegli(Selezione::Valori));
         }
-        if pulsante_striscia(ui, tema, Strumento::Codice, "Build: il codice prodotto", sessione.selezione == Selezione::Build).clicked() {
+        if pulsante_striscia(ui, tema, Strumento::Codice, t("Build: il codice prodotto"), sessione.selezione == Selezione::Build).clicked() {
             azioni.push(Azione::Scegli(Selezione::Build));
         }
     });
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
         ui.add_space(4.0);
         let (icona, testo) =
-            if tema.scuro { (Strumento::Sole, "Passa al tema chiaro") } else { (Strumento::Luna, "Passa al tema scuro") };
+            if tema.scuro { (Strumento::Sole, t("Passa al tema chiaro")) } else { (Strumento::Luna, t("Passa al tema scuro")) };
         if pulsante_striscia(ui, tema, icona, testo, false).clicked() {
             azioni.push(Azione::CambiaTema);
         }
-        if pulsante_striscia(ui, tema, Strumento::Casa, "Chiudi il progetto", false).clicked() {
+        if pulsante_lingua(ui, tema).clicked() {
+            azioni.push(Azione::CambiaLingua);
+        }
+        if pulsante_striscia(ui, tema, Strumento::Casa, t("Chiudi il progetto"), false).clicked() {
             azioni.push(Azione::ChiudiProgetto);
         }
-        if pulsante_striscia(ui, tema, Strumento::Ingranaggio, "Impostazioni dell'agente", sessione.impostazioni.is_some()).clicked() {
+        if pulsante_striscia(ui, tema, Strumento::Ingranaggio, t("Impostazioni dell'agente"), sessione.impostazioni.is_some()).clicked() {
             azioni.push(Azione::ApriImpostazioni);
         }
     });
@@ -147,10 +164,10 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
     // Intestazione, con il pulsante per una pagina nuova.
     ui.horizontal(|ui| {
         ui.add_space(10.0);
-        ui.label(RichText::new("Progetto").strong().size(13.0));
+        ui.label(RichText::new(t("Progetto")).strong().size(13.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(6.0);
-            if ui.add(egui::Button::new(RichText::new("+").size(16.0).color(tema.tenue)).frame(false)).on_hover_text("Nuova pagina").clicked() {
+            if ui.add(egui::Button::new(RichText::new("+").size(16.0).color(tema.tenue)).frame(false)).on_hover_text(t("Nuova pagina")).clicked() {
                 sessione.nuova_pagina = Some(String::new());
             }
         });
@@ -163,7 +180,7 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
         ui.horizontal(|ui| {
             ui.add_space(6.0);
             let campo = ui.add(
-                egui::TextEdit::singleline(indirizzo).hint_text("dominio/nome, es. armi/spada").desired_width(ui.available_width() - 12.0),
+                egui::TextEdit::singleline(indirizzo).hint_text(t("dominio/nome, es. armi/spada")).desired_width(ui.available_width() - 12.0),
             );
             campo.request_focus();
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -175,7 +192,7 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
         });
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("Invio per creare, Esc per annullare.").color(tema.tenue).size(11.0));
+            ui.label(RichText::new(t("Invio per creare, Esc per annullare.")).color(tema.tenue).size(11.0));
         });
         ui.separator();
         if let Some(id) = crea {
@@ -207,7 +224,11 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
             attiva: false,
             coda: None,
             segno: None,
-            suggerimento: format!("Motore: {}", quadro.nome_motore),
+            suggerimento: if inglese() {
+                format!("Engine: {}", t_dinamico(&quadro.nome_motore))
+            } else {
+                format!("Motore: {}", quadro.nome_motore)
+            },
         })
         .clicked()
         {
@@ -218,7 +239,7 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.0);
-                ui.label(RichText::new("Ancora nessuna pagina. Scrivi nella chat, oppure usa il + qui sopra.").color(tema.tenue).size(12.5));
+                ui.label(RichText::new(t("Ancora nessuna pagina. Scrivi nella chat, oppure usa il + qui sopra.")).color(tema.tenue).size(12.5));
             });
         }
 
@@ -250,7 +271,8 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
                     Some(r) if !r.confermato => Some(("•", tema.accento)),
                     _ => None,
                 };
-                let suggerimento = if motivo.is_empty() { stato.nome().to_string() } else { format!("{}: {motivo}", stato.nome()) };
+                let motivo = motivo_stato(&motivo);
+                let suggerimento = if motivo.is_empty() { nome_stato(stato).to_string() } else { format!("{}: {motivo}", nome_stato(stato)) };
                 if riga(ui, tema, Riga {
                     livello: 2,
                     freccia: None,
@@ -276,7 +298,7 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
                 livello: 1,
                 freccia: Some(aperta),
                 icona: Icona::Cartella { colore: tema.relazione, aperta },
-                testo: "relazioni",
+                testo: t("relazioni"),
                 grassetto: false,
                 attiva: false,
                 coda: Some(quadro.progetto.relazioni.len().to_string()),
@@ -289,10 +311,12 @@ pub fn albero(ui: &mut Ui, tema: &Tema, sessione: &mut Sessione, azioni: &mut Ve
             }
             if aperta {
                 for relazione in &quadro.progetto.relazioni {
-                    let suggerimento = if relazione.domini.len() == 2 {
+                    let suggerimento = if relazione.domini.len() == 2 && inglese() {
+                        format!("Links {} and {}", relazione.domini[0], relazione.domini[1])
+                    } else if relazione.domini.len() == 2 {
                         format!("Collega {} e {}", relazione.domini[0], relazione.domini[1])
                     } else {
-                        "Il nome deve essere dominio-dominio".to_string()
+                        t("Il nome deve essere dominio-dominio").to_string()
                     };
                     if riga(ui, tema, Riga {
                         livello: 2,
@@ -331,7 +355,7 @@ pub fn legenda(ui: &mut Ui, tema: &Tema) {
             for stato in coppia {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 3.5, tema.colore_stato(*stato));
-                ui.label(RichText::new(stato.nome()).color(tema.tenue).size(11.0));
+                ui.label(RichText::new(nome_stato(*stato)).color(tema.tenue).size(11.0));
                 ui.add_space(10.0);
             }
         });

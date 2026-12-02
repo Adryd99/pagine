@@ -14,6 +14,7 @@ mod icone;
 mod impostazioni;
 #[cfg(feature = "istantanea")]
 mod istantanea;
+mod lingua;
 mod mappa;
 mod pagina;
 mod pezzi;
@@ -28,6 +29,7 @@ use pagine_motore::profili::nome_gioco_valido;
 use pagine_motore::progetto::{crea_progetto, slug, Config, ConfigAgente, ConfigFerro};
 use serde::{Deserialize, Serialize};
 
+use lingua::{inglese, t, Lingua};
 use pezzi::{pulsante, pulsante_pieno, riquadro, tenue, Azione};
 use stato::{Lavoro, Selezione, Sessione};
 use tema::Tema;
@@ -41,11 +43,14 @@ struct Memoria {
     scuro: bool,
     recenti: Vec<PathBuf>,
     ultimo: Option<PathBuf>,
+    /// La lingua dell'interfaccia. Manca negli stati salvati da versioni precedenti: allora è l'italiano.
+    #[serde(default)]
+    lingua: Lingua,
 }
 
 impl Default for Memoria {
     fn default() -> Self {
-        Memoria { scuro: true, recenti: Vec::new(), ultimo: None }
+        Memoria { scuro: true, recenti: Vec::new(), ultimo: None, lingua: Lingua::Italiano }
     }
 }
 
@@ -91,6 +96,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, opzioni: Opzioni) -> Self {
         let mut memoria: Memoria = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         memoria.recenti.retain(|r| e_progetto(r));
+        lingua::imposta(memoria.lingua);
         let tema = Tema::di(memoria.scuro);
         tema.applica(&cc.egui_ctx);
 
@@ -115,13 +121,18 @@ impl App {
         if let Some(cartella) = da_aprire.filter(|c| e_progetto(c)) {
             app.apri(&cartella, &cc.egui_ctx);
         }
-        // Nelle verifiche si può scegliere tema e vista di partenza.
+        // Nelle verifiche si può scegliere tema, lingua e vista di partenza.
         #[cfg(feature = "istantanea")]
         {
             if let Ok(nome) = std::env::var("PAGINE_TEMA") {
                 app.memoria.scuro = nome != "chiaro";
                 app.tema = Tema::di(app.memoria.scuro);
                 app.tema.applica(&cc.egui_ctx);
+            }
+            // PAGINE_LINGUA=en mette l'inglese, qualsiasi altro valore (it) l'italiano.
+            if let Ok(nome) = std::env::var("PAGINE_LINGUA") {
+                app.memoria.lingua = if nome == "en" { Lingua::Inglese } else { Lingua::Italiano };
+                lingua::imposta(app.memoria.lingua);
             }
             let vista = app.istantanea.as_ref().and_then(|i| i.vista.clone());
             if let (Some(vista), Some(sessione)) = (vista, app.sessione.as_mut()) {
@@ -149,7 +160,11 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} · Pagine", sessione.quadro.progetto.nome())));
                 self.sessione = Some(sessione);
             }
-            Err(e) => self.mostra_errore(format!("Non riesco ad aprire il progetto: {e}")),
+            Err(e) => self.mostra_errore(if inglese() {
+                format!("Cannot open the project: {e}")
+            } else {
+                format!("Non riesco ad aprire il progetto: {e}")
+            }),
         }
     }
 
@@ -160,17 +175,21 @@ impl App {
     }
 
     fn scegli_e_apri(&mut self, ctx: &egui::Context) {
-        if let Some(cartella) = rfd::FileDialog::new().set_title("Apri un progetto").pick_folder() {
+        if let Some(cartella) = rfd::FileDialog::new().set_title(t("Apri un progetto")).pick_folder() {
             if e_progetto(&cartella) {
                 self.apri(&cartella, ctx);
             } else {
-                self.mostra_errore(format!("In questa cartella manca il file progetto.json:\n{}", cartella.display()));
+                self.mostra_errore(if inglese() {
+                    format!("This folder has no progetto.json file:\n{}", cartella.display())
+                } else {
+                    format!("In questa cartella manca il file progetto.json:\n{}", cartella.display())
+                });
             }
         }
     }
 
     fn scegli_cartella_nuova(&mut self, ctx: &egui::Context) {
-        let scelta = rfd::FileDialog::new().set_title("Scegli o crea la cartella del nuovo progetto").pick_folder();
+        let scelta = rfd::FileDialog::new().set_title(t("Scegli o crea la cartella del nuovo progetto")).pick_folder();
         if let Some(cartella) = scelta {
             if e_progetto(&cartella) {
                 self.apri(&cartella, ctx);
@@ -184,9 +203,13 @@ impl App {
     fn crea(&mut self, cartella: &Path, motore: &str, ctx: &egui::Context) {
         let mut config = Config { motore: Some(motore.to_string()), ..Default::default() };
         if motore == "ferro" {
-            let Some(radice_ferro) = rfd::FileDialog::new().set_title("Dove si trova Ferro?").pick_folder() else { return };
+            let Some(radice_ferro) = rfd::FileDialog::new().set_title(t("Dove si trova Ferro?")).pick_folder() else { return };
             if !radice_ferro.join("crates").join("ferro_app").exists() {
-                self.mostra_errore(format!("Non sembra Ferro: in questa cartella non trovo crates/ferro_app.\n{}", radice_ferro.display()));
+                self.mostra_errore(if inglese() {
+                    format!("This does not look like Ferro: there is no crates/ferro_app in this folder.\n{}", radice_ferro.display())
+                } else {
+                    format!("Non sembra Ferro: in questa cartella non trovo crates/ferro_app.\n{}", radice_ferro.display())
+                });
                 return;
             }
             let mut gioco = slug(&cartella.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -212,6 +235,14 @@ impl App {
             self.memoria.scuro = !self.memoria.scuro;
             self.tema = Tema::di(self.memoria.scuro);
             self.tema.applica(ctx);
+            return;
+        }
+        if let Azione::CambiaLingua = azione {
+            self.memoria.lingua = match self.memoria.lingua {
+                Lingua::Italiano => Lingua::Inglese,
+                Lingua::Inglese => Lingua::Italiano,
+            };
+            lingua::imposta(self.memoria.lingua);
             return;
         }
         if let Azione::ChiudiProgetto = azione {
@@ -279,7 +310,7 @@ impl App {
                 s.impostazioni = None;
                 Ok(())
             }
-            Azione::CambiaTema | Azione::ChiudiProgetto => Ok(()),
+            Azione::CambiaTema | Azione::CambiaLingua | Azione::ChiudiProgetto => Ok(()),
         };
         if let Err(e) = esito {
             self.mostra_errore(e.0);
@@ -298,21 +329,21 @@ impl App {
                 ui.set_width(larghezza);
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.label(RichText::new("Pagine").size(34.0).strong());
-                    ui.label(RichText::new("Descrivi il software a parole. Gli agenti lo trasformano in codice.").color(tema.tenue).size(15.0));
+                    ui.label(RichText::new(t("Descrivi il software a parole. Gli agenti lo trasformano in codice.")).color(tema.tenue).size(15.0));
                     ui.add_space(22.0);
                     ui.horizontal(|ui| {
-                        if pulsante_pieno(ui, &tema, "Nuovo progetto", true).clicked() {
+                        if pulsante_pieno(ui, &tema, t("Nuovo progetto"), true).clicked() {
                             self.scegli_cartella_nuova(&ctx);
                         }
-                        if pulsante(ui, "Apri un progetto…", true).clicked() {
+                        if pulsante(ui, t("Apri un progetto…"), true).clicked() {
                             self.scegli_e_apri(&ctx);
                         }
                     });
                     ui.add_space(30.0);
-                    ui.label(RichText::new("PROGETTI RECENTI").color(tema.tenue).size(11.5).strong());
+                    ui.label(RichText::new(t("PROGETTI RECENTI")).color(tema.tenue).size(11.5).strong());
                     ui.add_space(4.0);
                     if self.memoria.recenti.is_empty() {
-                        tenue(ui, &tema, "Ancora nessun progetto aperto.");
+                        tenue(ui, &tema, t("Ancora nessun progetto aperto."));
                     }
                     let mut da_aprire = None;
                     for cartella in &self.memoria.recenti {
@@ -349,7 +380,9 @@ impl App {
         if let Some(cartella) = self.nuovo.as_ref().map(|n| n.cartella.clone()) {
             let mut scelta: Option<&str> = None;
             let mut annulla = false;
-            egui::Window::new("Nuovo progetto")
+            egui::Window::new(t("Nuovo progetto"))
+                // L'identità della finestra non dipende dalla lingua.
+                .id(egui::Id::unique("Nuovo progetto"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -357,12 +390,12 @@ impl App {
                     ui.set_width(420.0);
                     tenue(ui, &tema, cartella.display().to_string());
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Con quale motore di gioco?").strong());
+                    ui.label(RichText::new(t("Con quale motore di gioco?")).strong());
                     ui.add_space(4.0);
                     for (motore, nome, nota) in [
-                        ("ferro", "Ferro", "Il tuo engine in Rust. Ti chiederò dove si trova."),
-                        ("node", "JavaScript", "Per prove veloci senza engine. Richiede Node installato."),
-                        ("prova", "Prova", "Nessun linguaggio e nessun modello: per provare l'app."),
+                        ("ferro", "Ferro", t("Il tuo engine in Rust. Ti chiederò dove si trova.")),
+                        ("node", "JavaScript", t("Per prove veloci senza engine. Richiede Node installato.")),
+                        ("prova", t("Prova"), t("Nessun linguaggio e nessun modello: per provare l'app.")),
                     ] {
                         ui.horizontal(|ui| {
                             if ui.add_sized([110.0, 28.0], egui::Button::new(nome)).clicked() {
@@ -372,7 +405,7 @@ impl App {
                         });
                     }
                     ui.add_space(6.0);
-                    if pezzi::pulsante_nudo(ui, &tema, "Annulla").clicked() {
+                    if pezzi::pulsante_nudo(ui, &tema, t("Annulla")).clicked() {
                         annulla = true;
                     }
                 });
@@ -445,20 +478,21 @@ impl App {
 
         // La conferma prima di eliminare una pagina.
         if let Some(id) = sessione.da_eliminare.clone() {
-            egui::Window::new("Eliminare la pagina?")
+            egui::Window::new(t("Eliminare la pagina?"))
+                .id(egui::Id::unique("Eliminare la pagina?"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
                     ui.set_width(380.0);
                     ui.label(RichText::new(&id).strong());
-                    tenue(ui, &tema, "Alla prossima build verrà cancellato anche il suo codice.");
+                    tenue(ui, &tema, t("Alla prossima build verrà cancellato anche il suo codice."));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if pulsante_pieno(ui, &tema, "Elimina", true).clicked() {
+                        if pulsante_pieno(ui, &tema, t("Elimina"), true).clicked() {
                             azioni.push(Azione::Elimina(id.clone()));
                         }
-                        if pulsante(ui, "Annulla", true).clicked() {
+                        if pulsante(ui, t("Annulla"), true).clicked() {
                             azioni.push(Azione::NonEliminare);
                         }
                     });
@@ -490,7 +524,7 @@ impl App {
                     ui.set_max_width(560.0);
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(&messaggio).color(tema.errore)).wrap());
-                        if ui.add(egui::Button::new(RichText::new("Chiudi").color(tema.errore).strong()).frame(false)).clicked() {
+                        if ui.add(egui::Button::new(RichText::new(t("Chiudi")).color(tema.errore).strong()).frame(false)).clicked() {
                             chiudi = true;
                         }
                     });
@@ -551,6 +585,7 @@ impl App {
                 }
                 "salva-impostazioni" => Some(Azione::SalvaImpostazioni),
                 "tema" => Some(Azione::CambiaTema),
+                "lingua" => Some(Azione::CambiaLingua),
                 "capisci" => Some(Azione::Capisci(resto)),
                 "conferma" => Some(Azione::Conferma(resto)),
                 "provata" => Some(Azione::Provata(resto)),

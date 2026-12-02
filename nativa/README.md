@@ -20,7 +20,7 @@ Alla prima apertura compare la schermata di benvenuto, con «Nuovo progetto» e 
 
 | Zona | Cosa fa |
 | --- | --- |
-| Striscia a sinistra | Progetto, Mappa, Valori, Build. In fondo: impostazioni dell'agente, chiudi il progetto, tema chiaro o scuro |
+| Striscia a sinistra | Progetto, Mappa, Valori, Build. In fondo: impostazioni dell'agente, chiudi il progetto, lingua (italiano o inglese), tema chiaro o scuro |
 | Build | La struttura del codice prodotto: i file, la pagina che ha generato ognuno, e il contenuto in sola lettura |
 | Albero | Domini, pagine e relazioni, con un'icona per tipo e un puntino per lo stato |
 | Barra in alto | Avvia la build. Mentre gira mostra una barra di avanzamento, la pagina e il passo in corso, e i tempi. Alla fine dice com'è andata, pagina per pagina |

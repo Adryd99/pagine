@@ -385,7 +385,11 @@ impl Sessione {
         let Some(editor) = &self.editor else { return Ok(()) };
         let id = chat::indirizzo_pulito(&editor.id)?;
         if matches!(self.selezione, Selezione::Nuova(_)) && chat::leggi_testo_pagina(&self.radice, &id)?.is_some() {
-            return Err(Errore(format!("La pagina \"{id}\" esiste già.")));
+            return Err(Errore(if crate::lingua::inglese() {
+                format!("The page \"{id}\" already exists.")
+            } else {
+                format!("La pagina \"{id}\" esiste già.")
+            }));
         }
         chat::scrivi_testo_pagina(&self.radice, &id, &editor.testo)?;
         self.ricarica()?;
@@ -522,7 +526,11 @@ impl Sessione {
             };
             match lavoro {
                 Lavoro::Build => {
-                    manda(Messaggio::Riga(format!("Build con l'agente {}", agente.nome())));
+                    manda(Messaggio::Riga(if crate::lingua::inglese() {
+                        format!("Build with the {} agent", agente.nome())
+                    } else {
+                        format!("Build con l'agente {}", agente.nome())
+                    }));
                     let esito = build::build_interrompibile(
                         &radice,
                         agente.as_mut(),
@@ -591,7 +599,8 @@ impl Sessione {
             match messaggio {
                 Messaggio::Riga(riga) => self.righe_build.push(riga),
                 Messaggio::Evento(evento) => {
-                    if let Some(riga) = evento.riga() {
+                    // La riga è scritta nella lingua dell'interfaccia.
+                    if let Some(riga) = crate::lingua::riga_evento(&evento) {
                         self.righe_build.push(riga);
                     }
                     if let Some(avanzamento) = self.avanzamento.as_mut() {
